@@ -26,6 +26,9 @@ from src.validators.spec_rules import (
     CONTROL_REQUIRED_TABLES,
     PROFILE_REQUIRED_TABLES,
     build_test_steps_for_control,
+    get_column_aliases,
+    get_row_field_value,
+    normalize_name,
 )
 
 try:
@@ -729,12 +732,7 @@ def _split_profile_values(value: object) -> set[str]:
 
 
 def _row_value(row: dict[str, Any], *column_names: str) -> str:
-    lookup = {str(key).upper(): value for key, value in row.items()}
-    for column_name in column_names:
-        value = lookup.get(column_name.upper())
-        if value is not None and str(value).strip():
-            return str(value).strip()
-    return ""
+    return get_row_field_value(row, *column_names)
 
 
 def _is_valid_identifier(value: str) -> bool:
@@ -804,21 +802,31 @@ def _row_matches_strong_profile_finding(
 
 def _detect_key_columns(profile: str, available_columns: list[str]) -> list[str]:
     """Heuristic: which columns identify a unique row for finding lookup."""
-    upper = {c.upper(): c for c in available_columns}
+    upper = {normalize_name(c): c for c in available_columns}
+
+    def _first_matching(*technical_names: str) -> list[str]:
+        for technical in technical_names:
+            for alias in get_column_aliases(technical):
+                if alias in upper:
+                    return [upper[alias]]
+        return []
+
     if profile in {"RSPARAM", "TPFET"}:
-        for cand in ("PARAMETER", "NAME"):
-            if cand in upper:
-                return [upper[cand]]
+        matched = _first_matching("PARAMETER", "NAME")
+        if matched:
+            return matched
     if profile in {"USR02", "AGR_USERS"}:
-        if "BNAME" in upper:
-            return [upper["BNAME"]]
-        if "UNAME" in upper:
-            return [upper["UNAME"]]
+        matched = _first_matching("BNAME", "UNAME")
+        if matched:
+            return matched
     if profile in {"UST04", "USH04"}:
-        if "BNAME" in upper:
-            return [upper["BNAME"]]
-    if profile == "AGR_1251" and "AGR_NAME" in upper:
-        return [upper["AGR_NAME"]]
+        matched = _first_matching("BNAME")
+        if matched:
+            return matched
+    if profile == "AGR_1251":
+        matched = _first_matching("AGR_NAME")
+        if matched:
+            return matched
     return []
 
 

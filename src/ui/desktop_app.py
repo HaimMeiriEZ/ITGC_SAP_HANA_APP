@@ -70,8 +70,8 @@ from src.persistence.controls_catalog_loader import (
     load_and_apply_catalog,
     save_catalog,
 )
-from src.readers.excel_reader import ExcelFileReader
-from src.readers.text_reader import TextFileReader
+from src.readers.field_canonicalize import canonicalize_rows_for_profile
+from src.readers.tabular import read_tabular_rows
 from src.reporting.excel_report import ExcelReportWriter
 from src.reporting.working_paper_report import write_control_working_paper
 from src.services.audit_service import (
@@ -93,6 +93,13 @@ from src.services.user_preview_service import (
     format_user_preview_value_for_display,
     get_user_preview_sort_value,
     parse_user_preview_date,
+)
+from src.services.process_logger import (
+    close_active_run,
+    get_process_logger,
+    install_excepthook,
+    register_atexit_close,
+    setup_process_logging,
 )
 from src.services.user_review_service import (
     build_user_review_incomplete_reason,
@@ -116,6 +123,8 @@ from src.validators.spec_rules import (
     get_audit_control_definition,
     get_column_aliases,
     get_profile_audit_controls,
+    get_row_field_value,
+    resolve_user_creation_date_raw,
 )
 
 
@@ -873,7 +882,22 @@ class ValidationDesktopApp(QMainWindow):
         if hasattr(self, "console_output"):
             self.console_output.append(html)
             self.console_output.ensureCursorVisible()
+        plog = get_process_logger()
+        if plog is not None:
+            level_map = {
+                "error": "ERROR",
+                "warn": "WARNING",
+                "title": "INFO",
+                "info": "INFO",
+                "dim": "DEBUG",
+            }
+            summary = message if len(message) <= 240 else message[:237] + "..."
+            plog.log_step("UI console", level=level_map.get(level, "INFO"), result=summary)
         QApplication.processEvents()
+
+    def closeEvent(self, event: Any) -> None:  # type: ignore[override]
+        close_active_run(None)
+        super().closeEvent(event)
 
     def _enter_intake_stage_b(self) -> None:
         """Show the run-log table (Stage B of progressive intake UI). Console is always visible."""
@@ -3724,13 +3748,14 @@ class ValidationDesktopApp(QMainWindow):
         if period_start is None or period_end is None:
             return False
 
-        last_login_date = self._parse_user_preview_date(usr_entry.get("TRDAT", ""))
+        last_login_raw = get_row_field_value(usr_entry, "TRDAT") or str(usr_entry.get("TRDAT", "") or "")
+        last_login_date = self._parse_user_preview_date(last_login_raw)
         if last_login_date is not None and period_start <= last_login_date.date() <= period_end:
             return True
 
         return self._validity_period_overlaps(
-            usr_entry.get("GLTGV", ""),
-            usr_entry.get("GLTGB", ""),
+            get_row_field_value(usr_entry, "GLTGV") or str(usr_entry.get("GLTGV", "") or ""),
+            get_row_field_value(usr_entry, "GLTGB") or str(usr_entry.get("GLTGB", "") or ""),
             period_start,
             period_end,
         )
@@ -3825,6 +3850,12 @@ class ValidationDesktopApp(QMainWindow):
             last_login_date = self._parse_user_preview_date(usr_entry.get("TRDAT", ""))
             password_change_date = self._parse_user_preview_date(usr_entry.get("PWDCHGDATE", ""))
             password_set_date = self._parse_user_preview_date(usr_entry.get("PWDSETDATE", ""))
+
+            trdat_raw = str(usr_entry.get("TRDAT", "") or "").strip()
+            if not trdat_raw or last_login_date is None:
+                findings.append(
+                    "משתמש שטרם התחבר למערכת (אין Last Logon Date) — סיכון חשבון פתוח ללא שימוש"
+                )
 
             if extraction_date is not None and last_login_date is not None:
                 inactivity_days = (extraction_date.date() - last_login_date.date()).days
@@ -4685,19 +4716,7 @@ class ValidationDesktopApp(QMainWindow):
 
     @staticmethod
     def _get_row_value(row: dict[str, Any], *candidates: str) -> str:
-        normalized_row = {
-            str(key).strip().upper(): value
-            for key, value in row.items()
-            if not str(key).startswith("__")
-        }
-        for candidate in candidates:
-            for alias in get_column_aliases(candidate):
-                if alias in normalized_row:
-                    value = normalized_row[alias]
-                    if value is None:
-                        continue
-                    return str(value).strip()
-        return ""
+        return get_row_field_value(row, *candidates)
 
     def _get_authorized_stms_users(self) -> list[str]:
         table = self.system_settings_widgets.get("authorized_stms_users")
@@ -4740,27 +4759,22 @@ class ValidationDesktopApp(QMainWindow):
             return []
 
         preview_rows: list[dict[str, Any]] = []
-        text_reader = TextFileReader()
-        excel_reader = ExcelFileReader()
 
         for raw_path in file_paths:
             try:
                 path = Path(raw_path)
                 suffix = path.suffix.lower()
-                if suffix in {".txt", ".csv"}:
-                    rows = text_reader.read(path)
-                elif suffix in {".xlsx", ".xlsm"}:
-                    rows = excel_reader.read(path)
-                else:
+                if suffix not in {".txt", ".csv", ".xlsx", ".xlsm", ".xls"}:
                     continue
-
-                preview_rows.extend(
+                rows = read_tabular_rows(path)
+                annotated = [
                     {
                         **row,
                         "__source_file": path.name,
                     }
                     for row in rows
-                )
+                ]
+                preview_rows.extend(canonicalize_rows_for_profile(annotated, slot_key))
             except Exception:
                 continue
 
@@ -5214,14 +5228,26 @@ class ValidationDesktopApp(QMainWindow):
         self.validation_thread.finished.connect(self._on_slot_validation_worker_finished)
 
         self._set_validation_running_state(True, slot_key)
+        plog = get_process_logger()
+        if plog is not None:
+            plog.info(
+                f"Analysis start: {slot_key}",
+                f"{len(file_paths)} file(s)",
+            )
         self.validation_thread.start()
 
     @Slot(str, list, object)
     def _on_slot_validation_worker_succeeded(self, slot_key: str, file_paths: list[str], result: object) -> None:
+        plog = get_process_logger()
+        if plog is not None:
+            plog.info(f"Analysis end: {slot_key}", "completed")
         self._handle_slot_validation_success(slot_key, file_paths, result, show_feedback=True)
 
     @Slot(str, list, str)
     def _on_slot_validation_worker_failed(self, slot_key: str, file_paths: list[str], error_text: str) -> None:
+        plog = get_process_logger()
+        if plog is not None:
+            plog.fail(f"Analysis: {slot_key}", error_text)
         self._handle_slot_validation_error(slot_key, file_paths, error_text, show_feedback=True)
 
     @Slot()
@@ -5528,10 +5554,18 @@ class ValidationDesktopApp(QMainWindow):
     ) -> dict[str, Any]:
         file_names = ", ".join(Path(p).name for p in file_paths)
         self._log_to_console(f"קולט: {slot_key}  ▸  {file_names}", "title")
+        plog = get_process_logger()
+        if plog is not None:
+            plog.info(
+                f"Slot intake start: {slot_key}",
+                f"{len(file_paths)} file(s)",
+            )
         try:
             result = self._process_slot_validation(slot_key, file_paths)
         except Exception as error:
             self._log_to_console(f"שגיאה בעיבוד {slot_key}: {error}", "error")
+            if plog is not None:
+                plog.fail(f"Slot intake: {slot_key}", str(error), exc=error)
             return self._handle_slot_validation_error(
                 slot_key,
                 file_paths,
@@ -5540,6 +5574,8 @@ class ValidationDesktopApp(QMainWindow):
                 update_summary_ui,
             )
 
+        if plog is not None:
+            plog.info(f"Slot intake end: {slot_key}", "completed")
         return self._handle_slot_validation_success(
             slot_key,
             file_paths,
@@ -6391,8 +6427,14 @@ class ValidationDesktopApp(QMainWindow):
                         _pop_pairs: set[tuple[str, str]] = set()
                         for _r in self.control_to_slot_rows.get(control_id, []):
                             if isinstance(_r, dict):
-                                _c = str(_r.get("MANDT") or _r.get("CLIENT") or "").strip().upper()
-                                _u = str(_r.get("BNAME") or _r.get("UNAME") or "").strip().upper()
+                                _c = (
+                                    get_row_field_value(_r, "MANDT")
+                                    or str(_r.get("MANDT") or _r.get("CLIENT") or "")
+                                ).strip().upper()
+                                _u = (
+                                    get_row_field_value(_r, "BNAME", "UNAME")
+                                    or str(_r.get("BNAME") or _r.get("UNAME") or "")
+                                ).strip().upper()
                                 if _c and _u:
                                     _pop_pairs.add((_c, _u))
                         total_records = len(_pop_pairs) if _pop_pairs else len(all_users)
@@ -7796,12 +7838,12 @@ class ValidationDesktopApp(QMainWindow):
         )
 
     def _compute_joiners_findings(self) -> None:
-        """Identify new users (GLTGV within audit period) for MA5.1-13_AYALON_24.
+        """Identify new users (ERDAT/GLTGV within audit period) for MA5.1-13_AYALON_24.
 
-        Filters USR02 rows where GLTGV falls within the configured audit period.
-        Each new user is surfaced as a finding for manual auditor review.
-        Populates audit_summary_records, audit_details_by_control, and
-        control_to_slot_rows so that the working paper export works correctly.
+        Filters USR02 rows whose creation date (ERDAT, with GLTGV fallback;
+        descriptive SE16 headers supported via aliases) falls within the
+        configured audit period. Each new user is surfaced as a finding for
+        manual auditor review.
         """
         control_id = "MA5.1-13_AYALON_24"
         self.audit_summary_records.pop(control_id, None)
@@ -7839,27 +7881,15 @@ class ValidationDesktopApp(QMainWindow):
                 continue
 
             # --- Creation-date resolution: prefer ERDAT, fall back to GLTGV ---
-            # Try ERDAT (technical) then common formal-header variants
-            erdat_raw = (
-                str(row.get("ERDAT", "") or "").strip()
-                or str(row.get("CREATION DATE", "") or "").strip()
-                or str(row.get("CREATED ON", "") or "").strip()
+            # Alias-aware so descriptive SE16 headers work
+            # (e.g. "Creation Date of User Master").
+            date_field_used, date_value_display = resolve_user_creation_date_raw(row)
+            creation_parsed = (
+                self._parse_user_preview_date(date_value_display) if date_value_display else None
             )
-            erdat_parsed = self._parse_user_preview_date(erdat_raw)
-
-            if erdat_parsed is not None:
-                creation_date = erdat_parsed.date()
-                date_field_used = "ERDAT"
-                date_value_display = erdat_raw
-            else:
-                # ERDAT absent/unparseable — fall back to GLTGV
-                gltgv_raw = str(row.get("GLTGV", "") or "").strip()
-                gltgv_parsed = self._parse_user_preview_date(gltgv_raw)
-                if gltgv_parsed is None:
-                    continue  # no usable creation date → skip row
-                creation_date = gltgv_parsed.date()
-                date_field_used = "GLTGV"
-                date_value_display = gltgv_raw
+            if creation_parsed is None:
+                continue  # no usable creation date → skip row
+            creation_date = creation_parsed.date()
 
             # --- Period filter ---
             if creation_date < period_start_date:
@@ -7869,11 +7899,15 @@ class ValidationDesktopApp(QMainWindow):
 
             bname = self._get_row_value(row, "BNAME")
             mandt = self._get_row_value(row, "MANDT")
-            gltgv_str = str(row.get("GLTGV", "-") or "-").strip()
-            gltgb_str = str(row.get("GLTGB", "-") or "-").strip()
-            ustyp = str(row.get("USTYP", "-") or "-").strip()
-            status_raw = str(row.get("STATUS", "-") or "-").strip()
-            trdat = str(row.get("TRDAT", "-") or "-").strip()
+            gltgv_str = self._get_row_value(row, "GLTGV") or "-"
+            gltgb_str = self._get_row_value(row, "GLTGB") or "-"
+            ustyp = self._get_row_value(row, "USTYP") or "-"
+            status_raw = (
+                self._get_row_value(row, "STATUS")
+                or self._get_row_value(row, "UFLAG")
+                or "-"
+            )
+            trdat = self._get_row_value(row, "TRDAT") or "-"
 
             new_user_rows.append(row)
             findings.append({
@@ -8561,13 +8595,24 @@ class ValidationDesktopApp(QMainWindow):
             # Build AGR_1251 lookup by role (O(m))
             _agr1251_by_role: dict[str, list[dict[str, Any]]] = {}
             for _r in self.agr_1251_cached_rows:
-                _k = str(_r.get("AGR_NAME") or "").strip().upper()
+                _k = (
+                    get_row_field_value(_r, "AGR_NAME")
+                    or str(_r.get("AGR_NAME") or "")
+                ).strip().upper()
                 if _k:
                     _agr1251_by_role.setdefault(_k, []).append(_r)
 
             # Count cross-join total in O(n)
             _cross_total = sum(
-                len(_agr1251_by_role.get(str(r.get("AGR_NAME") or "").strip().upper(), []))
+                len(
+                    _agr1251_by_role.get(
+                        (
+                            get_row_field_value(r, "AGR_NAME")
+                            or str(r.get("AGR_NAME") or "")
+                        ).strip().upper(),
+                        [],
+                    )
+                )
                 for r in self.agr_users_cached_rows
             )
 
@@ -8585,17 +8630,20 @@ class ValidationDesktopApp(QMainWindow):
                 # Small population: build full cross-join
                 raw_population_rows = []
                 for _u_row in self.agr_users_cached_rows:
-                    _agr_name = str(_u_row.get("AGR_NAME") or "").strip().upper()
+                    _agr_name = (
+                        get_row_field_value(_u_row, "AGR_NAME")
+                        or str(_u_row.get("AGR_NAME") or "")
+                    ).strip().upper()
                     for _a_row in _agr1251_by_role.get(_agr_name, []):
                         raw_population_rows.append({
                             "__profile": "AGR_1251 × AGR_USERS",
-                            "MANDT":    _u_row.get("MANDT", "-"),
-                            "UNAME":    _u_row.get("UNAME", "-"),
-                            "AGR_NAME": _u_row.get("AGR_NAME", "-"),
-                            "OBJECT":   _a_row.get("OBJECT", "-"),
-                            "FIELD":    _a_row.get("FIELD", "-"),
-                            "LOW":      _a_row.get("LOW", "-"),
-                            "HIGH":     _a_row.get("HIGH", "-"),
+                            "MANDT": get_row_field_value(_u_row, "MANDT") or _u_row.get("MANDT", "-"),
+                            "UNAME": get_row_field_value(_u_row, "UNAME") or _u_row.get("UNAME", "-"),
+                            "AGR_NAME": get_row_field_value(_u_row, "AGR_NAME") or _u_row.get("AGR_NAME", "-"),
+                            "OBJECT": get_row_field_value(_a_row, "OBJECT") or _a_row.get("OBJECT", "-"),
+                            "FIELD": get_row_field_value(_a_row, "FIELD") or _a_row.get("FIELD", "-"),
+                            "LOW": get_row_field_value(_a_row, "LOW") or _a_row.get("LOW", "-"),
+                            "HIGH": get_row_field_value(_a_row, "HIGH") or _a_row.get("HIGH", "-"),
                         })
 
         # For the user-review completion control, the raw population is the full review report
@@ -8684,6 +8732,10 @@ class ValidationDesktopApp(QMainWindow):
         if not chosen_path.lower().endswith(".xlsx"):
             chosen_path += ".xlsx"
 
+        plog = get_process_logger()
+        if plog is not None:
+            plog.info("Working paper export start", control_id)
+
         try:
             notes: list[str] = []
             if control_id == "MA3-3_AYALON_14" and not self._get_critical_roles():
@@ -8753,6 +8805,8 @@ class ValidationDesktopApp(QMainWindow):
                 compensating_control_entry=self.compensating_controls_data.get(control_id),
             )
         except Exception as exc:
+            if plog is not None:
+                plog.fail("Working paper export", str(exc), exc=exc)
             QMessageBox.critical(
                 self,
                 "שגיאה בייצוא",
@@ -8760,6 +8814,8 @@ class ValidationDesktopApp(QMainWindow):
             )
             return None
 
+        if plog is not None:
+            plog.info("Working paper export end", Path(chosen_path).name)
         if _silent_output_path is None:
             QMessageBox.information(
                 self,
@@ -9779,7 +9835,13 @@ class ValidationDesktopApp(QMainWindow):
 
 def launch_desktop_app() -> None:
     install_root = ensure_runtime_data(get_install_root())
+    setup_process_logging(install_root, triggered_by="Desktop UI")
+    install_excepthook()
+    register_atexit_close()
     app = get_qt_app()
     window = ValidationDesktopApp(base_dir=install_root)
     window.show()
-    app.exec()
+    try:
+        app.exec()
+    finally:
+        close_active_run(None)

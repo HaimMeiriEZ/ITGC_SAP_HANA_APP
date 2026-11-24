@@ -73,7 +73,7 @@ class ValidationEngine:
                     ValidationIssue(
                         row_number=0,
                         column_name=column,
-                        message="עמודת חובה חסרה",
+                        message=f"עמודת חובה חסרה: {column}",
                     )
                 )
 
@@ -82,6 +82,11 @@ class ValidationEngine:
         ]
 
         for row_number, row in enumerate(rows, start=1):
+            original_keys_by_normalized = {
+                normalize_name(key): str(key)
+                for key in row.keys()
+                if not str(key).startswith("__")
+            }
             normalized_row = {
                 normalize_name(key): value
                 for key, value in row.items()
@@ -89,10 +94,13 @@ class ValidationEngine:
             }
             for column in present_required_columns:
                 value = None
+                matched_source_header: str | None = None
                 for candidate in required_column_aliases[column]:
                     if candidate not in normalized_row:
                         continue
                     candidate_value = normalized_row.get(candidate)
+                    if matched_source_header is None:
+                        matched_source_header = original_keys_by_normalized.get(candidate)
                     if candidate_value is None:
                         if value is None:
                             value = candidate_value
@@ -108,11 +116,18 @@ class ValidationEngine:
                     row,
                     column,
                 ):
+                    if matched_source_header and normalize_name(matched_source_header) != normalize_name(column):
+                        message = (
+                            f"ערך חובה חסר בשדה {column} "
+                            f"(עמודה במקור: {matched_source_header})"
+                        )
+                    else:
+                        message = f"ערך חובה חסר בשדה {column}"
                     issues.append(
                         ValidationIssue(
                             row_number=row_number,
                             column_name=column,
-                            message="ערך חובה חסר",
+                            message=message,
                             source_file=str(row.get("__source_file", "")),
                         )
                     )

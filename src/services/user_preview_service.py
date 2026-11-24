@@ -1,28 +1,86 @@
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Any, Callable
+import re
+from datetime import date, datetime
+from typing import Any, Callable, Literal
+
+SlashOrder = Literal["mdy", "dmy", "auto"]
 
 
-def parse_user_preview_date(raw_value: object) -> datetime | None:
-    normalized_value = "" if raw_value is None else str(raw_value).strip()
+def parse_user_preview_date(
+    raw_value: object,
+    *,
+    prefer: SlashOrder = "mdy",
+) -> datetime | None:
+    """Parse common SAP/Excel date representations into datetime.
+
+    Slash dates from SAP ALV / HTML ``.xls`` exports are typically ``MM/DD/YYYY``.
+    When both parts are ``<= 12``, ``prefer`` decides the order (default ``mdy``).
+    """
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, datetime):
+        return raw_value
+    if isinstance(raw_value, date):
+        return datetime(raw_value.year, raw_value.month, raw_value.day)
+
+    normalized_value = str(raw_value).strip()
     if not normalized_value:
         return None
 
+    # Trim trailing time from openpyxl stringification when already ISO-like.
+    if " " in normalized_value and re.match(r"^\d{4}-\d{2}-\d{2}\s", normalized_value):
+        normalized_value = normalized_value.split(" ", 1)[0]
+
     supported_patterns = [
         "%Y-%m-%d",
+        "%Y-%m-%d %H:%M:%S",
         "%Y%m%d",
         "%d.%m.%Y",
-        "%d/%m/%Y",
         "%d.%m.%y",
-        "%d/%m/%y",
     ]
     for pattern in supported_patterns:
         try:
             return datetime.strptime(normalized_value, pattern)
         except ValueError:
             continue
+
+    if "/" in normalized_value:
+        return _parse_slash_date(normalized_value, prefer=prefer)
     return None
+
+
+def _parse_slash_date(value: str, *, prefer: SlashOrder) -> datetime | None:
+    match = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{2,4})", value.strip())
+    if not match:
+        return None
+    first = int(match.group(1))
+    second = int(match.group(2))
+    year = int(match.group(3))
+    if year < 100:
+        year += 2000 if year < 70 else 1900
+
+    if first > 12 and second <= 12:
+        day, month = first, second
+    elif second > 12 and first <= 12:
+        month, day = first, second
+    else:
+        order = "mdy" if prefer == "auto" else prefer
+        if order == "mdy":
+            month, day = first, second
+        else:
+            day, month = first, second
+
+    try:
+        return datetime(year, month, day)
+    except ValueError:
+        # Fallback to the alternate order when the preferred one is invalid.
+        try:
+            if month == first and day == second:
+                return datetime(year, second, first)
+            return datetime(year, first, second)
+        except ValueError:
+            return None
 
 
 def format_user_preview_value_for_display(_field_name: str, value: object) -> str:

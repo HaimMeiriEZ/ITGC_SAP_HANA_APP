@@ -40,7 +40,7 @@ def knowledge_base_dir(install_root: Path | None = None) -> Path:
 
 
 def ensure_runtime_data(install_root: Path | None = None) -> Path:
-    """Create writable data dirs and seed knowledge_base from the bundle if missing.
+    """Create writable data dirs and seed knowledge_base / logging config if missing.
 
     Does not overwrite existing files (e.g. client ``system_settings.json`` or
     an already-edited catalog).
@@ -53,17 +53,28 @@ def ensure_runtime_data(install_root: Path | None = None) -> Path:
         "evidence",
         "compensating_controls",
         "knowledge_base",
+        "logs",
+        "job_history",
+        "config",
     ):
         (data_dir / sub).mkdir(parents=True, exist_ok=True)
 
     bundle_kb = get_bundle_root() / "data" / "knowledge_base"
     dest_kb = data_dir / "knowledge_base"
     if bundle_kb.is_dir():
-        for name in ("controls_catalog.json", "field_labels.json"):
+        for name in ("controls_catalog.json", "field_labels.json", "logging_config.json"):
             src = bundle_kb / name
             dest = dest_kb / name
             if src.is_file() and not dest.exists():
                 shutil.copy2(src, dest)
+
+    # Writable logging config (seed once; client may edit environment / retention)
+    logging_seed = dest_kb / "logging_config.json"
+    if not logging_seed.exists():
+        logging_seed = bundle_kb / "logging_config.json"
+    dest_logging = data_dir / "config" / "logging_config.json"
+    if logging_seed.is_file() and not dest_logging.exists():
+        shutil.copy2(logging_seed, dest_logging)
     return root
 
 

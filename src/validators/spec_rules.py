@@ -22,7 +22,9 @@ PROFILE_REQUIRED_COLUMNS: dict[str, list[str]] = {
 
 PROFILE_REQUIRED_ANY_GROUPS: dict[str, list[tuple[str, ...]]] = {
     "USERS": [("LAST_SUCCESSFUL_CONNECT", "LAST_SUCCESSFUL_CONNECT_DATE")],
-    "USR02": [("TRDAT", "LTIME")],
+    # TRDAT/LTIME are optional for intake: empty Last Logon Date is valid
+    # (never-logged-in user) and is raised as an audit finding instead.
+    "USR02": [],
     "ADR6_USR21": [],
     "E070": [("AS4DATE", "TRFUNCTION")],
     "RSPARAM": [("PARAMETER", "NAME")],
@@ -36,13 +38,13 @@ PROFILE_OPTIONAL_VALUE_COLUMNS: dict[str, set[str]] = {
 }
 
 PROFILE_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
-    "TRKORR": ("REQUEST", "REQUEST NUMBER", "TRANSPORT REQUEST"),
+    "TRKORR": ("REQUEST", "REQUEST NUMBER", "TRANSPORT REQUEST", "REQUEST/TASK"),
     "STATUS": ("RC", "RETURN CODE", "FUNCTION", "TRFUNCTION"),
     "AS4USER": ("OWNER", "USER", "CREATED BY", "USER NAME"),
     "IMPORT_USER": ("IMPORT USER", "IMPORTED BY", "IMPORTED USER"),
     "AS4DATE": ("DATE", "CHANGE DATE"),
     "TRFUNCTION": ("RC", "RETURN CODE", "FUNCTION", "STATUS"),
-    "MANDT": ("CLT", "CLIENT"),
+    "MANDT": ("CLT", "CLIENT", "CL."),
     "BNAME": ("USER", "USER NAME", "USERNAME"),
     "UNAME": ("USER", "USER NAME", "USERNAME"),
     "USER_NAME": ("USER", "USER NAME", "USERNAME"),
@@ -66,15 +68,35 @@ PROFILE_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "NAME_FIRST": ("FIRST NAME", "GIVEN NAME"),
     "NAME_LAST": ("LAST NAME", "SURNAME", "FAMILY NAME"),
     "NAME_TEXTC": ("FULL NAME", "DISPLAY NAME", "FORMAL NAME"),
-    "COMPANY": ("COMPANY NAME", "ORGANIZATION"),
+    "COMPANY": ("COMPANY NAME", "ORGANIZATION", "COMPANY IN USER'S ADDRESS"),
     "DEPARTMENT": ("DEPARTMENT NAME", "ORG UNIT", "ORGANIZATIONAL UNIT"),
-    "GLTGV": ("VALID FROM",),
-    "GLTGB": ("VALID TO",),
-    "ERDAT": ("CREATION DATE", "CREATED ON", "USER CREATED", "CREATED"),
+    "GLTGV": ("VALID FROM", "USER VALID FROM", "VALID FROM DATE"),
+    "GLTGB": ("VALID TO", "USER VALID TO", "VALID TO DATE"),
+    "ERDAT": (
+        "CREATION DATE",
+        "CREATED ON",
+        "USER CREATED",
+        "CREATED",
+        "CREATION DATE OF USER MASTER",
+        "CREATION DATE OF THE USER MASTER",
+        "CREATION DATE OF THE USER MASTER RECORD",
+    ),
     "USTYP": ("USER TYPE",),
+    "UFLAG": ("USER LOCK STATUS", "LOCK STATUS", "USER LOCK"),
+    "TRDAT": ("LAST LOGON DATE", "LAST LOGIN DATE", "LAST SUCCESSFUL LOGON DATE"),
+    "LTIME": ("LAST LOGON TIME", "LAST LOGIN TIME", "LAST SUCCESSFUL LOGON TIME"),
     "LOCNT": ("NUMBER OF FAILED LOGON ATTEMPTS", "FAILED LOGON ATTEMPTS", "FAILED LOGONS"),
-    "PWDINITIAL": ("PASSWORD INITIAL", "INITIAL PASSWORD", "PWD INITIAL"),
-    "PWDCHGDATE": ("PASSWORD CHANGE DATE", "PWD CHANGE DATE"),
+    "PWDINITIAL": (
+        "PASSWORD INITIAL",
+        "INITIAL PASSWORD",
+        "PWD INITIAL",
+        "INDICATOR: PASSWORD IS INITIAL",
+    ),
+    "PWDCHGDATE": (
+        "PASSWORD CHANGE DATE",
+        "PWD CHANGE DATE",
+        "DATE OF LAST PASSWORD CHANGE",
+    ),
     "PWDSETDATE": ("PASSWORD SET DATE", "PWD SET DATE"),
     "OCOD1": ("PASSWORD",),
     "PASSCODE": ("PASSWORD HASH VALUE", "PASSWORD HASH VALUE (SHA1, 160 BIT)"),
@@ -82,8 +104,8 @@ PROFILE_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "SECURITY_POLICY": ("SECURITY POLICY",),
     "OBJECT": ("AUTH OBJECT", "AUTHORIZATION OBJECT"),
     "FIELD": ("FIELD NAME", "AUTH FIELD"),
-    "LOW": ("LOW VALUE", "FROM", "FROM VALUE"),
-    "HIGH": ("HIGH VALUE", "TO", "TO VALUE"),
+    "LOW": ("LOW VALUE", "FROM", "FROM VALUE", "AUTHORIZATION VALUE"),
+    "HIGH": ("HIGH VALUE", "TO", "TO VALUE", "AUTHORIZATION VALUE__2"),
     "MODDA": ("CHANGE DATE", "MODIFICATION DATE", "MODIFIED DATE"),
     "MODTI": ("CHANGE TIME", "MODIFICATION TIME", "MODIFIED TIME"),
     "MODBE": ("CHANGED BY", "MODIFIED BY", "MODIFIER"),
@@ -94,7 +116,6 @@ PROFILE_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
 PROFILE_STRUCTURE_RULES: dict[str, dict[str, Any]] = {
     "USR02": {
         "required_all": ["BNAME", "UFLAG"],
-        "required_one_of": [("TRDAT", "LTIME")],
         "friendly_name": "USR02",
     },
     "ADR6_USR21": {
@@ -676,6 +697,41 @@ def get_column_aliases(candidate: str) -> list[str]:
 
 def matches_column_alias(available_columns: set[str], candidate: str) -> bool:
     return any(alias in available_columns for alias in get_column_aliases(candidate))
+
+
+def get_row_field_value(row: dict[str, Any], *candidates: str) -> str:
+    """Return the first non-empty cell matching any technical name or alias."""
+    normalized_row = {
+        str(key).strip().upper(): value
+        for key, value in row.items()
+        if not str(key).startswith("__")
+    }
+    for candidate in candidates:
+        for alias in get_column_aliases(candidate):
+            if alias not in normalized_row:
+                continue
+            value = normalized_row[alias]
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                return text
+    return ""
+
+
+def resolve_user_creation_date_raw(row: dict[str, Any]) -> tuple[str, str]:
+    """Resolve USR02 creation date raw value: prefer ERDAT, else GLTGV.
+
+    Returns ``(field_used, raw_value)``. ``field_used`` is empty when neither
+    field is present (caller still needs to parse the raw value).
+    """
+    erdat_raw = get_row_field_value(row, "ERDAT")
+    if erdat_raw:
+        return "ERDAT", erdat_raw
+    gltgv_raw = get_row_field_value(row, "GLTGV")
+    if gltgv_raw:
+        return "GLTGV", gltgv_raw
+    return "", ""
 
 
 def detect_validation_profile(source_name: str | None, rows: list[dict[str, Any]]) -> str | None:
