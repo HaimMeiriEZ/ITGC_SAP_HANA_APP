@@ -4,10 +4,22 @@ from itertools import chain
 from pathlib import Path
 from typing import Any, Iterator
 
+from src.readers.date_normalize import normalize_row_dates
+from src.readers.header_utils import uniquify_headers
+
 
 class TextFileReader:
     METADATA_PREFIXES = ("table:", "displayed fields:", "entries for", "time interval")
-    ENCODING_CANDIDATES = ("utf-8-sig", "utf-8", "cp1255", "cp1252", "latin-1")
+    ENCODING_CANDIDATES = (
+        "utf-8-sig",
+        "utf-16",
+        "utf-16-le",
+        "utf-16-be",
+        "utf-8",
+        "cp1255",
+        "cp1252",
+        "latin-1",
+    )
     HEADER_HINTS = {
         "TRKORR",
         "REQUEST",
@@ -96,8 +108,21 @@ class TextFileReader:
             delimiter = self._detect_delimiter("".join(preview_lines))
             header_index = self._find_header_line_index(preview_lines, delimiter)
             relevant_preview = preview_lines[header_index:]
+            if not relevant_preview:
+                return
+
+            header_reader = csv.reader(
+                [relevant_preview[0]],
+                delimiter=delimiter,
+                skipinitialspace=True,
+            )
+            raw_headers = next(header_reader, [])
+            unique_headers = uniquify_headers(
+                [self._clean_cell_text(cell) for cell in raw_headers]
+            )
             reader = csv.DictReader(
-                chain(relevant_preview, handle),
+                chain(relevant_preview[1:], handle),
+                fieldnames=unique_headers,
                 delimiter=delimiter,
                 skipinitialspace=True,
                 restkey="__extra__",
@@ -108,7 +133,8 @@ class TextFileReader:
                 normalized_row = self._normalize_row(row)
                 if not normalized_row:
                     continue
-                current_batch.append(normalized_row)
+                # SAP ALV / UTF-16 ".xls" text exports use MM/DD/YYYY slash dates.
+                current_batch.append(normalize_row_dates(normalized_row, slash_order="mdy"))
                 if len(current_batch) >= chunk_size:
                     yield current_batch
                     current_batch = []
@@ -122,6 +148,14 @@ class TextFileReader:
         if not sample:
             return "utf-8-sig"
 
+        # Prefer explicit BOMs — common for SAP ALV saved as ".xls" text.
+        if sample.startswith(b"\xff\xfe"):
+            return "utf-16-le"
+        if sample.startswith(b"\xfe\xff"):
+            return "utf-16-be"
+        if sample.startswith(b"\xef\xbb\xbf"):
+            return "utf-8-sig"
+
         for encoding in cls.ENCODING_CANDIDATES:
             try:
                 sample.decode(encoding)
@@ -133,7 +167,9 @@ class TextFileReader:
 
     @staticmethod
     def _clean_cell_text(value: object) -> str:
-        return re.sub(r"\s+", " ", str(value).strip().strip('"'))
+        # Strip UTF-8/UTF-16 BOM that may stick to the first header cell.
+        text = str(value).lstrip("\ufeff").strip().strip('"')
+        return re.sub(r"\s+", " ", text)
 
     @classmethod
     def _find_header_line_index(cls, lines: list[str], delimiter: str) -> int:
@@ -193,7 +229,7 @@ class TextFileReader:
             if key in (None, "__extra__"):
                 continue
 
-            key_text = str(key).strip()
+            key_text = str(key).lstrip("\ufeff").strip()
             if not key_text:
                 continue
 

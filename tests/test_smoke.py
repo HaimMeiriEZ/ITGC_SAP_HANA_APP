@@ -18,7 +18,7 @@ from src.pipeline import (
 from src.reporting.working_paper_report import write_control_working_paper
 from src.ui.desktop_app import ValidationDesktopApp, get_qt_app
 from src.validators.engine import ValidationEngine
-from src.validators.spec_rules import build_strong_profile_issues
+from src.validators.spec_rules import CONTROL_REQUIRED_TABLES, build_strong_profile_issues
 
 
 class TestSmoke(unittest.TestCase):
@@ -208,6 +208,9 @@ class TestSmoke(unittest.TestCase):
         self.assertEqual(detail["user_name"], "AROMI")
         self.assertEqual(detail["actual_value"], "SAP_ALL, S_A.SYSTEM")
         self.assertEqual(detail["expected_value"], "")
+        self.assertIn("STATUS", detail)
+        self.assertIn("USTYP", detail)
+        self.assertIn("TRDAT", detail)
 
     def test_working_paper_marks_strong_profile_raw_rows_as_findings(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -235,6 +238,15 @@ class TestSmoke(unittest.TestCase):
                     "__source_file": "UST04.txt",
                 },
             ]
+            raw_rows = [
+                {
+                    **row,
+                    "STATUS": "פעיל" if row["BNAME"] == "AROMI" else "נעול",
+                    "USTYP": "A",
+                    "TRDAT": "2026-01-15",
+                }
+                for row in raw_rows
+            ]
             detail_rows = [
                 {
                     "control_id": "MA3-3_AYALON_14",
@@ -247,6 +259,9 @@ class TestSmoke(unittest.TestCase):
                     "check_type": "פרופילים חזקים",
                     "client": "100",
                     "user_name": "AROMI",
+                    "STATUS": "פעיל",
+                    "USTYP": "A",
+                    "TRDAT": "2026-01-15",
                     "actual_value": "SAP_ALL, S_A.SYSTEM",
                     "expected_value": "",
                     "status": "עם ממצא",
@@ -266,7 +281,17 @@ class TestSmoke(unittest.TestCase):
                 },
                 detail_rows=detail_rows,
                 raw_population_rows=raw_rows,
-                ipe_entries=[],
+                ipe_entries=[
+                    {
+                        "id": "usr02-ipe",
+                        "original_filename": "usr02_screenshot.png",
+                        "stored_path": "",
+                        "control_ids": [],
+                        "added_at": "2026-05-31",
+                        "extraction_date": "2026-05-31",
+                        "population_count": 10,
+                    }
+                ],
                 work_environment_label="FPP - PROD - סביבת ייצור",
                 output_path=output_path,
             )
@@ -276,11 +301,23 @@ class TestSmoke(unittest.TestCase):
             self.assertIn("ריכוז ממצאים", workbook.sheetnames)
             self.assertNotIn("פירוט הבדיקה", workbook.sheetnames)
 
+            overview = workbook[workbook.sheetnames[0]]
+            overview_values = [
+                str(overview.cell(row=row, column=2).value or "")
+                for row in range(2, overview.max_row + 1)
+            ]
+            self.assertTrue(any("USR02" in value for value in overview_values))
+            self.assertIn("USR02", CONTROL_REQUIRED_TABLES["MA3-3_AYALON_14"])
+
             sheet = workbook["אוכלוסיה נבחנת"]
             headers = [sheet.cell(row=2, column=col).value for col in range(1, sheet.max_column + 1)]
             status_column = headers.index("סטטוס") + 1
             user_column = headers.index("BNAME") + 1
             profile_column = headers.index("PROFILE") + 1
+            self.assertIn("סטטוס משתמש", headers)
+            self.assertIn("סוג משתמש", headers)
+            self.assertIn("כניסה אחרונה", headers)
+            user_status_column = headers.index("סטטוס משתמש") + 1
 
             statuses = {
                 (sheet.cell(row=row, column=user_column).value, sheet.cell(row=row, column=profile_column).value):
@@ -290,9 +327,206 @@ class TestSmoke(unittest.TestCase):
             self.assertEqual(statuses[("AROMI", "SAP_ALL")], "עם ממצא")
             self.assertEqual(statuses[("AROMI", "S_A.SYSTEM")], "עם ממצא")
             self.assertEqual(statuses[("AVINOS", "SAP_NEW")], "תקין")
+            self.assertEqual(sheet.cell(row=3, column=user_status_column).value, "פעיל")
 
             findings_sheet = workbook["ריכוז ממצאים"]
             self.assertEqual(findings_sheet.cell(row=1, column=1).value, "אוכלוסייה רלוונטית / רשומות לפי כללי הבקרה")
+            findings_headers = [
+                findings_sheet.cell(row=2, column=col).value
+                for col in range(1, findings_sheet.max_column + 1)
+            ]
+            self.assertIn("סטטוס משתמש", findings_headers)
+            self.assertIn("סוג משתמש", findings_headers)
+            self.assertIn("כניסה אחרונה", findings_headers)
+
+            ipe_sheet = workbook["IPE"]
+            ipe_names = [
+                ipe_sheet.cell(row=row, column=2).value
+                for row in range(2, ipe_sheet.max_row + 1)
+            ]
+            self.assertIn("usr02_screenshot.png", ipe_names)
+
+    def test_ma33_working_paper_export_enriches_usr02_and_includes_ipe(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            base_dir = Path(temp_dir)
+            usr02_path = base_dir / "usr02.txt"
+            usr02_path.write_text(
+                "MANDT;BNAME;UFLAG;USTYP;TRDAT\n"
+                "100;AROMI;0;A;20260115\n",
+                encoding="utf-8",
+            )
+            ust04_rows = [
+                {
+                    "MANDT": "100",
+                    "BNAME": "AROMI",
+                    "PROFILE": "SAP_ALL",
+                    "__profile": "UST04",
+                    "__source_file": "UST04.txt",
+                }
+            ]
+            issues = build_strong_profile_issues("UST04", ust04_rows)
+            result = ValidationResult(rows=ust04_rows, issues=issues, detected_profile="UST04")
+
+            get_qt_app()
+            window = ValidationDesktopApp(base_dir=base_dir)
+            try:
+                window.slot_widgets["USR02"]["selected_paths"] = [str(usr02_path)]
+                window._upsert_permissions_control_data("UST04", result, issues, "2026-05-31")
+                window._sync_permissions_findings_into_analysis_summary()
+
+                detail = window.audit_details_by_control["MA3-3_AYALON_14"][0]
+                self.assertEqual(detail["STATUS"], "פעיל")
+                self.assertEqual(detail["USTYP"], "A")
+                self.assertTrue(str(detail["TRDAT"]).replace("-", "") in {"20260115", "2026-01-15"})
+
+                window.control_to_slot_rows["MA3-3_AYALON_14"] = list(ust04_rows)
+                window.control_to_slot_key["MA3-3_AYALON_14"] = "UST04"
+                window.ipe_evidence_data["USR02"] = [
+                    {
+                        "id": "usr02-only",
+                        "original_filename": "usr02_for_ma33.png",
+                        "stored_path": "",
+                        "control_ids": [],
+                        "added_at": "2026-05-31",
+                    }
+                ]
+
+                output_path = base_dir / "ma33_wp.xlsx"
+                saved = window._export_control_working_paper(
+                    "MA3-3_AYALON_14",
+                    _silent_output_path=output_path,
+                )
+                self.assertEqual(saved, output_path)
+
+                workbook = load_workbook(output_path)
+                examined = workbook["אוכלוסיה נבחנת"]
+                examined_headers = [
+                    examined.cell(row=2, column=col).value
+                    for col in range(1, examined.max_column + 1)
+                ]
+                self.assertIn("סטטוס משתמש", examined_headers)
+                status_col = examined_headers.index("סטטוס משתמש") + 1
+                self.assertEqual(examined.cell(row=3, column=status_col).value, "פעיל")
+
+                findings = workbook["ריכוז ממצאים"]
+                findings_headers = [
+                    findings.cell(row=2, column=col).value
+                    for col in range(1, findings.max_column + 1)
+                ]
+                self.assertIn("סטטוס משתמש", findings_headers)
+                self.assertIn("כניסה אחרונה", findings_headers)
+
+                overview = workbook[workbook.sheetnames[0]]
+                overview_text = " ".join(
+                    str(overview.cell(row=row, column=2).value or "")
+                    for row in range(2, overview.max_row + 1)
+                )
+                self.assertIn("USR02", overview_text)
+
+                ipe_sheet = workbook["IPE"]
+                ipe_names = [
+                    ipe_sheet.cell(row=row, column=2).value
+                    for row in range(2, ipe_sheet.max_row + 1)
+                ]
+                self.assertIn("usr02_for_ma33.png", ipe_names)
+            finally:
+                window.close()
+
+    def test_ma11_working_paper_export_enriches_usr02_and_includes_ipe(self) -> None:
+        self.assertIn("USR02", CONTROL_REQUIRED_TABLES["MA1-1_AYALON_10"])
+        self.assertIn("USR02", CONTROL_REQUIRED_TABLES["MA5.1-13_AYALON_24"])
+        self.assertIn("USR02", CONTROL_REQUIRED_TABLES["MA5.3-13_AYALON_25"])
+        self.assertIn("USR02", CONTROL_REQUIRED_TABLES["MA7-17_AYALON_30"])
+
+        with TemporaryDirectory() as temp_dir:
+            base_dir = Path(temp_dir)
+            usr02_path = base_dir / "usr02.txt"
+            usr02_path.write_text(
+                "MANDT;BNAME;UFLAG;USTYP;TRDAT\n"
+                "100;AROMI;0;A;20260115\n",
+                encoding="utf-8",
+            )
+
+            get_qt_app()
+            window = ValidationDesktopApp(base_dir=base_dir)
+            try:
+                window.slot_widgets["USR02"]["selected_paths"] = [str(usr02_path)]
+                window.agr_users_cached_rows = [
+                    {"MANDT": "100", "UNAME": "AROMI", "AGR_NAME": "Z_SU01_ADMIN"}
+                ]
+                window.agr_1251_cached_rows = [
+                    {
+                        "AGR_NAME": "Z_SU01_ADMIN",
+                        "OBJECT": "S_TCODE",
+                        "FIELD": "TCD",
+                        "LOW": "SU01",
+                        "HIGH": "",
+                    }
+                ]
+                window.audit_summary_records["MA1-1_AYALON_10"] = {
+                    "control_id": "MA1-1_AYALON_10",
+                    "source_file": "AGR_1251 × AGR_USERS",
+                    "extraction_date": "2026-05-31",
+                    "total_records": 1,
+                    "finding_records": 1,
+                    "description": "הרשאות ניהול משתמשים",
+                }
+                window.audit_details_by_control["MA1-1_AYALON_10"] = [
+                    {
+                        "control_id": "MA1-1_AYALON_10",
+                        "client": "100",
+                        "user_name": "AROMI",
+                        "STATUS": "פעיל",
+                        "USTYP": "A",
+                        "TRDAT": "2026-01-15",
+                        "actual_value": "Z_SU01_ADMIN",
+                        "status": "עם ממצא",
+                        "full_description": "משתמש: AROMI",
+                    }
+                ]
+                window.control_to_slot_key["MA1-1_AYALON_10"] = "AGR_USERS"
+                window.ipe_evidence_data["USR02"] = [
+                    {
+                        "id": "usr02-ma11",
+                        "original_filename": "usr02_for_ma11.png",
+                        "stored_path": "",
+                        "control_ids": [],
+                        "added_at": "2026-05-31",
+                    }
+                ]
+
+                output_path = base_dir / "ma11_wp.xlsx"
+                saved = window._export_control_working_paper(
+                    "MA1-1_AYALON_10",
+                    _silent_output_path=output_path,
+                )
+                self.assertEqual(saved, output_path)
+
+                workbook = load_workbook(output_path)
+                overview = workbook[workbook.sheetnames[0]]
+                overview_text = " ".join(
+                    str(overview.cell(row=row, column=2).value or "")
+                    for row in range(2, overview.max_row + 1)
+                )
+                self.assertIn("USR02", overview_text)
+
+                examined = workbook["אוכלוסיה נבחנת"]
+                examined_headers = [
+                    examined.cell(row=2, column=col).value
+                    for col in range(1, examined.max_column + 1)
+                ]
+                self.assertIn("סטטוס משתמש", examined_headers)
+                status_col = examined_headers.index("סטטוס משתמש") + 1
+                self.assertEqual(examined.cell(row=3, column=status_col).value, "פעיל")
+
+                ipe_sheet = workbook["IPE"]
+                ipe_names = [
+                    ipe_sheet.cell(row=row, column=2).value
+                    for row in range(2, ipe_sheet.max_row + 1)
+                ]
+                self.assertIn("usr02_for_ma11.png", ipe_names)
+            finally:
+                window.close()
 
     def test_working_paper_marks_ush04_modbe_strong_profile_rows_as_findings(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -555,6 +789,11 @@ class TestSmoke(unittest.TestCase):
         ]
         from datetime import date
 
+        window._load_preview_rows = lambda slot: (
+            [{"MANDT": "100", "BNAME": "NEWUSER", "UFLAG": "0", "USTYP": "A", "TRDAT": "20260210"}]
+            if slot == "USR02"
+            else []
+        )
         window._build_joiners_auth_rows_for_control(
             control_id="MA5.1-13_AYALON_24",
             new_user_rows=[{"MANDT": "100", "BNAME": "NEWUSER", "ERDAT": "20260110"}],
@@ -571,6 +810,9 @@ class TestSmoke(unittest.TestCase):
         self.assertTrue(initial_rows)
         self.assertTrue(all(r.get("AGR_NAME") == "Z_ROLE_FIRST" for r in initial_rows))
         self.assertTrue(all(r.get("assignment_source") == "period_from_dat" for r in rows))
+        self.assertTrue(all(r.get("STATUS") == "פעיל" for r in rows))
+        self.assertTrue(all(r.get("USTYP") == "A" for r in rows))
+        self.assertTrue(all(r.get("TRDAT") == "20260210" for r in rows))
 
     def test_joiners_auth_rows_fallback_when_from_dat_missing(self) -> None:
         window = self._window
@@ -625,6 +867,9 @@ class TestSmoke(unittest.TestCase):
                     "__profile": "AGR_1251 × AGR_USERS",
                     "MANDT": "100",
                     "UNAME": "NEWUSER",
+                    "STATUS": "פעיל",
+                    "USTYP": "A",
+                    "TRDAT": "20260210",
                     "AGR_NAME": "Z_ROLE_FIRST",
                     "FROM_DAT": "20260115",
                     "TO_DAT": "99991231",
@@ -639,6 +884,9 @@ class TestSmoke(unittest.TestCase):
                     "__profile": "AGR_1251 × AGR_USERS",
                     "MANDT": "100",
                     "UNAME": "NEWUSER",
+                    "STATUS": "פעיל",
+                    "USTYP": "A",
+                    "TRDAT": "20260210",
                     "AGR_NAME": "Z_ROLE_LATER",
                     "FROM_DAT": "20260201",
                     "TO_DAT": "99991231",
@@ -688,13 +936,22 @@ class TestSmoke(unittest.TestCase):
             sheet = workbook["הרשאות משתמשים חדשים"]
             headers = [
                 sheet.cell(row=3, column=col).value
-                for col in range(1, 12)
+                for col in range(1, 16)
                 if sheet.cell(row=3, column=col).value
             ]
             self.assertIn("רול", headers)
             self.assertIn("שיוך ראשוני", headers)
+            self.assertIn("סטטוס משתמש", headers)
+            self.assertIn("סוג משתמש", headers)
+            self.assertIn("כניסה אחרונה", headers)
+            overview = workbook[workbook.sheetnames[0]]
+            overview_text = " ".join(
+                str(overview.cell(row=row, column=2).value or "")
+                for row in range(2, overview.max_row + 1)
+            )
+            self.assertIn("STATUS/USTYP/TRDAT", overview_text)
 
-    def test_ma717_active_user_filter_trdat_or_validity(self) -> None:
+    def test_ma717_scope_filter_by_status_not_activity_period(self) -> None:
         window = self._window
         window._reset_runtime_state()
         window._current_system_settings = lambda: {
@@ -705,20 +962,18 @@ class TestSmoke(unittest.TestCase):
         window._current_work_environment_label = lambda: "FPP - PROD"
         window._load_preview_rows = lambda slot: (
             [
-                {"MANDT": "100", "BNAME": "ACTIVE_TRDAT", "TRDAT": "20260215", "GLTGV": "", "GLTGB": ""},
+                {"MANDT": "100", "BNAME": "ACTIVE_TRDAT", "UFLAG": "0", "TRDAT": "20260215"},
                 {
                     "MANDT": "100",
-                    "BNAME": "ACTIVE_VALIDITY",
+                    "BNAME": "ACTIVE_OLD_LOGIN",
+                    "UFLAG": "0",
                     "TRDAT": "20240101",
-                    "GLTGV": "20260101",
-                    "GLTGB": "20261231",
                 },
                 {
                     "MANDT": "100",
-                    "BNAME": "INACTIVE_USER",
+                    "BNAME": "LOCKED_OUTSIDE",
+                    "UFLAG": "64",
                     "TRDAT": "20240101",
-                    "GLTGV": "20240101",
-                    "GLTGB": "20241231",
                 },
             ]
             if slot == "USR02"
@@ -735,10 +990,18 @@ class TestSmoke(unittest.TestCase):
             },
             {
                 "MANDT": "100",
-                "BNAME": "ACTIVE_VALIDITY",
+                "BNAME": "ACTIVE_OLD_LOGIN",
                 "NAME_TEXTC": "Noam",
                 "DEPARTMENT": "IT",
                 "STATUS": "פעיל",
+                "TRDAT": "20240101",
+            },
+            {
+                "MANDT": "100",
+                "BNAME": "LOCKED_OUTSIDE",
+                "NAME_TEXTC": "Locked",
+                "DEPARTMENT": "IT",
+                "STATUS": "נעול",
                 "TRDAT": "20240101",
             },
         ]
@@ -751,8 +1014,8 @@ class TestSmoke(unittest.TestCase):
         self.assertEqual(summary["total_records"], 2)
         details = window.audit_details_by_control.get("MA7-17_AYALON_30") or []
         users = {str(row.get("user_name")) for row in details}
-        self.assertEqual(users, {"ACTIVE_TRDAT", "ACTIVE_VALIDITY"})
-        self.assertNotIn("INACTIVE_USER", users)
+        self.assertEqual(users, {"ACTIVE_TRDAT", "ACTIVE_OLD_LOGIN"})
+        self.assertNotIn("LOCKED_OUTSIDE", users)
 
     def test_ma717_summary_population_only(self) -> None:
         window = self._window
@@ -818,6 +1081,11 @@ class TestSmoke(unittest.TestCase):
         ]
         from datetime import date
 
+        window._load_preview_rows = lambda slot: (
+            [{"MANDT": "100", "BNAME": "ACTIVE_USER", "UFLAG": "64", "USTYP": "S", "TRDAT": "20260201"}]
+            if slot == "USR02"
+            else []
+        )
         window._build_joiners_auth_rows_for_control(
             control_id="MA7-17_AYALON_30",
             new_user_rows=[{"MANDT": "100", "BNAME": "ACTIVE_USER"}],
@@ -831,6 +1099,9 @@ class TestSmoke(unittest.TestCase):
         self.assertEqual(agr_names, {"Z_ROLE_A", "Z_ROLE_B"})
         self.assertTrue(all(r.get("assignment_source") == "current_snapshot" for r in rows))
         self.assertTrue(all(r.get("is_initial_assignment") == "לא" for r in rows))
+        self.assertTrue(all(r.get("STATUS") == "נעול" for r in rows))
+        self.assertTrue(all(r.get("USTYP") == "S" for r in rows))
+        self.assertTrue(all(r.get("TRDAT") == "20260201" for r in rows))
 
     def test_working_paper_includes_active_users_privilege_sheet(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -840,6 +1111,9 @@ class TestSmoke(unittest.TestCase):
                     "__profile": "AGR_1251 × AGR_USERS",
                     "MANDT": "100",
                     "UNAME": "ACTIVE_USER",
+                    "STATUS": "נעול",
+                    "USTYP": "B",
+                    "TRDAT": "20260201",
                     "AGR_NAME": "Z_ROLE_A",
                     "FROM_DAT": "20250101",
                     "TO_DAT": "99991231",
@@ -890,11 +1164,20 @@ class TestSmoke(unittest.TestCase):
             sheet = workbook["הרשאות משתמשים פעילים"]
             headers = [
                 sheet.cell(row=3, column=col).value
-                for col in range(1, 12)
+                for col in range(1, 16)
                 if sheet.cell(row=3, column=col).value
             ]
             self.assertIn("רול", headers)
             self.assertIn("משתמש", headers)
+            self.assertIn("סטטוס משתמש", headers)
+            self.assertIn("סוג משתמש", headers)
+            self.assertIn("כניסה אחרונה", headers)
+            overview = workbook[workbook.sheetnames[0]]
+            overview_text = " ".join(
+                str(overview.cell(row=row, column=2).value or "")
+                for row in range(2, overview.max_row + 1)
+            )
+            self.assertIn("STATUS/USTYP/TRDAT", overview_text)
 
     def _setup_ma717_compute_window(
         self,
@@ -923,13 +1206,25 @@ class TestSmoke(unittest.TestCase):
         self._setup_ma717_compute_window(
             window,
             usr02_rows=[
-                {"MANDT": "100", "BNAME": "STRONG_USER", "TRDAT": "20260215", "GLTGV": "", "GLTGB": ""},
-                {"MANDT": "100", "BNAME": "NORMAL_USER", "TRDAT": "20260220", "GLTGV": "", "GLTGB": ""},
+                {"MANDT": "100", "BNAME": "STRONG_USER", "UFLAG": "0", "TRDAT": "20260215"},
+                {"MANDT": "100", "BNAME": "NORMAL_USER", "UFLAG": "0", "TRDAT": "20260220"},
             ],
             strong_profile_data={
                 "UST04": {"100": {"STRONG_USER": {"SAP_ALL"}}},
             },
         )
+        window.audit_details_by_control["MA3-3_AYALON_14"] = [
+            {
+                "control_id": "MA3-3_AYALON_14",
+                "client": "100",
+                "user_name": "STRONG_USER",
+                "actual_value": "SAP_ALL",
+                "status": "עם ממצא",
+                "STATUS": "פעיל",
+                "USTYP": "A",
+                "TRDAT": "20260215",
+            }
+        ]
 
         window._compute_active_users_permission_review()
 
@@ -949,6 +1244,45 @@ class TestSmoke(unittest.TestCase):
         strong_details = window.ma717_strong_profile_details_by_control.get("MA7-17_AYALON_30") or []
         self.assertEqual(len(strong_details), 1)
         self.assertEqual(strong_details[0]["user_name"], "STRONG_USER")
+
+    def test_ma717_strong_sheet_matches_ma33_findings_exactly(self) -> None:
+        window = self._window
+        self._setup_ma717_compute_window(
+            window,
+            usr02_rows=[
+                {"MANDT": "100", "BNAME": "STRONG_IN_PERIOD", "UFLAG": "0", "TRDAT": "20260215"},
+                {"MANDT": "100", "BNAME": "STRONG_OLD_LOGIN", "UFLAG": "0", "TRDAT": "20240101"},
+                {"MANDT": "100", "BNAME": "NORMAL_USER", "UFLAG": "0", "TRDAT": "20260220"},
+            ],
+        )
+        ma3_details = [
+            {
+                "control_id": "MA3-3_AYALON_14",
+                "client": "100",
+                "user_name": "STRONG_IN_PERIOD",
+                "actual_value": "SAP_ALL",
+                "status": "עם ממצא",
+            },
+            {
+                "control_id": "MA3-3_AYALON_14",
+                "client": "100",
+                "user_name": "STRONG_OLD_LOGIN",
+                "actual_value": "SAP_NEW",
+                "status": "עם ממצא",
+            },
+        ]
+        window.audit_details_by_control["MA3-3_AYALON_14"] = ma3_details
+
+        window._compute_active_users_permission_review()
+
+        strong_details = window.ma717_strong_profile_details_by_control.get("MA7-17_AYALON_30") or []
+        self.assertEqual(len(strong_details), 2)
+        strong_users = {str(row.get("user_name")) for row in strong_details}
+        self.assertEqual(strong_users, {"STRONG_IN_PERIOD", "STRONG_OLD_LOGIN"})
+        summary = window.audit_summary_records.get("MA7-17_AYALON_30")
+        assert summary is not None
+        self.assertEqual(summary["finding_records"], 2)
+        self.assertEqual(summary["total_records"], 3)
 
     def test_ma717_strong_profile_sheet_in_working_paper(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -1006,13 +1340,19 @@ class TestSmoke(unittest.TestCase):
         self._setup_ma717_compute_window(
             window,
             usr02_rows=[
-                {"MANDT": "100", "BNAME": "STRONG_USER", "TRDAT": "20260215", "GLTGV": "", "GLTGB": ""},
-                {"MANDT": "100", "BNAME": "NORMAL_USER", "TRDAT": "20260220", "GLTGV": "", "GLTGB": ""},
+                {"MANDT": "100", "BNAME": "STRONG_USER", "UFLAG": "0", "TRDAT": "20260215"},
+                {"MANDT": "100", "BNAME": "NORMAL_USER", "UFLAG": "0", "TRDAT": "20260220"},
             ],
-            strong_profile_data={
-                "UST04": {"100": {"STRONG_USER": {"SAP_ALL"}}},
-            },
         )
+        window.audit_details_by_control["MA3-3_AYALON_14"] = [
+            {
+                "control_id": "MA3-3_AYALON_14",
+                "client": "100",
+                "user_name": "STRONG_USER",
+                "actual_value": "SAP_ALL",
+                "status": "עם ממצא",
+            }
+        ]
         window.agr_users_cached_rows = [
             {"MANDT": "100", "UNAME": "STRONG_USER", "AGR_NAME": "Z_STRONG_ROLE"},
             {"MANDT": "100", "UNAME": "NORMAL_USER", "AGR_NAME": "Z_NORMAL_ROLE"},
@@ -1029,12 +1369,12 @@ class TestSmoke(unittest.TestCase):
         self.assertIn("NORMAL_USER", unames)
         self.assertNotIn("STRONG_USER", unames)
 
-    def test_ma717_strong_profile_note_when_no_ust04(self) -> None:
+    def test_ma717_strong_profile_note_when_no_ma33_findings(self) -> None:
         window = self._window
         self._setup_ma717_compute_window(
             window,
             usr02_rows=[
-                {"MANDT": "100", "BNAME": "ACTIVE_USER", "TRDAT": "20260215", "GLTGV": "", "GLTGB": ""},
+                {"MANDT": "100", "BNAME": "ACTIVE_USER", "UFLAG": "0", "TRDAT": "20260215"},
             ],
             strong_profile_data={},
         )
@@ -1042,7 +1382,7 @@ class TestSmoke(unittest.TestCase):
         window._compute_active_users_permission_review()
 
         note = window.ma717_strong_profile_notes_by_control.get("MA7-17_AYALON_30", "")
-        self.assertIn("UST04", note)
+        self.assertIn("MA3-3", note)
 
     def test_excel_report_is_created_with_summary_and_issues(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -2080,6 +2420,136 @@ class TestSmoke(unittest.TestCase):
             finally:
                 window.close()
 
+    def test_slot_intake_state_persists_paths_and_extraction_date(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            base_dir = Path(temp_dir)
+            input_dir = base_dir / "data" / "input"
+            input_dir.mkdir(parents=True, exist_ok=True)
+            usr02_path = input_dir / "usr02.txt"
+            usr02_path.write_text("BNAME;UFLAG\nUSER_A;0\n", encoding="utf-8")
+
+            get_qt_app()
+            first_window = ValidationDesktopApp(base_dir=base_dir)
+            try:
+                with patch(
+                    "src.ui.desktop_app.QFileDialog.getOpenFileNames",
+                    return_value=([str(usr02_path)], ""),
+                ):
+                    first_window.choose_file("USR02")
+                date_edit = first_window.slot_widgets["USR02"]["extraction_date_edit"]
+                date_edit.setText("2026-04-15")
+                first_window._persist_slot_intake_state()
+
+                state_path = base_dir / "data" / "output" / "slot_intake_state.json"
+                self.assertTrue(state_path.exists())
+                payload = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    payload["slots"]["USR02"]["selected_paths"],
+                    [str(usr02_path)],
+                )
+                self.assertEqual(payload["slots"]["USR02"]["extraction_date"], "2026-04-15")
+            finally:
+                first_window.close()
+
+            with patch("src.ui.desktop_app.QMessageBox.warning"):
+                second_window = ValidationDesktopApp(base_dir=base_dir)
+            try:
+                restored_paths = second_window.slot_widgets["USR02"]["selected_paths"]
+                self.assertEqual(restored_paths, [str(usr02_path)])
+                self.assertEqual(
+                    second_window.slot_widgets["USR02"]["extraction_date_edit"].text(),
+                    "2026-04-15",
+                )
+                # UI restore only — no automatic analysis rows.
+                self.assertEqual(second_window.run_log_table.rowCount(), 0)
+                # User-review tab should auto-refresh from restored USR02 paths.
+                self.assertGreaterEqual(second_window.user_preview_table.rowCount(), 1)
+            finally:
+                second_window.close()
+
+    def test_slot_intake_state_missing_path_keeps_date_and_marks_missing(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            base_dir = Path(temp_dir)
+            output_dir = base_dir / "data" / "output"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            missing_path = str(base_dir / "data" / "input" / "gone.txt")
+            (output_dir / "slot_intake_state.json").write_text(
+                json.dumps(
+                    {
+                        "slots": {
+                            "USR02": {
+                                "selected_paths": [missing_path],
+                                "extraction_date": "2026-03-01",
+                            }
+                        }
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            get_qt_app()
+            with patch("src.ui.desktop_app.QMessageBox.warning") as warn_mock:
+                window = ValidationDesktopApp(base_dir=base_dir)
+            try:
+                self.assertEqual(window.slot_widgets["USR02"]["selected_paths"], [])
+                self.assertEqual(
+                    window.slot_widgets["USR02"]["extraction_date_edit"].text(),
+                    "2026-03-01",
+                )
+                label_text = window.slot_widgets["USR02"]["path_label"].text()
+                self.assertIn("חסר", label_text)
+                self.assertIn("gone.txt", label_text)
+                self.assertTrue(warn_mock.called)
+            finally:
+                window.close()
+
+    def test_ipe_evidence_is_restored_on_startup(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            base_dir = Path(temp_dir)
+            evidence_dir = base_dir / "data" / "evidence" / "USR02"
+            evidence_dir.mkdir(parents=True, exist_ok=True)
+            image_path = evidence_dir / "shot.png"
+            # Minimal valid 1x1 PNG
+            image_path.write_bytes(
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+                b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00"
+                b"\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82"
+            )
+            output_dir = base_dir / "data" / "output"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            (output_dir / "ipe_evidence.json").write_text(
+                json.dumps(
+                    {
+                        "USR02": [
+                            {
+                                "id": "img-1",
+                                "original_filename": "shot.png",
+                                "stored_path": str(image_path),
+                                "control_ids": ["MA2-2_AYALON_6"],
+                                "added_at": "2026-04-15T10:00:00",
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            get_qt_app()
+            window = ValidationDesktopApp(base_dir=base_dir)
+            try:
+                entries = window.ipe_evidence_data.get("USR02") or []
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["original_filename"], "shot.png")
+                thumb_layout = window.slot_widgets["USR02"]["thumb_layout"]
+                # thumbnail widgets + trailing stretch
+                self.assertGreaterEqual(thumb_layout.count(), 2)
+            finally:
+                window.close()
+
     def test_export_run_log_to_excel_creates_file(self) -> None:
         with TemporaryDirectory() as temp_dir:
             base_dir = Path(temp_dir)
@@ -2367,6 +2837,7 @@ class TestSmoke(unittest.TestCase):
                 self.assertGreaterEqual(window.run_log_table.rowCount(), 2)
                 self.assertEqual(window.tabs.currentIndex(), 0)
                 self.assertTrue(information_mock.called or warning_mock.called)
+                self.assertGreaterEqual(window.user_preview_table.rowCount(), 1)
             finally:
                 window.close()
 
@@ -2741,13 +3212,47 @@ class TestSmoke(unittest.TestCase):
             finally:
                 window.close()
 
-    def test_developer_sod_finding_not_created_for_locked_developer(self) -> None:
+    def test_developer_sod_finding_kept_for_locked_developer_with_trdat_in_period(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            base_dir = Path(temp_dir)
+            usr02_path = base_dir / "usr02_100.txt"
+            usr02_path.write_text(
+                "MANDT;BNAME;UFLAG;TRDAT;LTIME;USTYP\n"
+                "100;DEVUSER;64;20260115;080000;A\n",
+                encoding="utf-8",
+            )
+
+            get_qt_app()
+            window = ValidationDesktopApp(base_dir=base_dir)
+            try:
+                window.slot_widgets["USR02"]["selected_paths"] = [str(usr02_path)]
+                window._current_system_settings = lambda: {
+                    "authorized_developers": [{"MANDT": "100", "BNAME": "DEVUSER"}],
+                    "user_review_period": {"start_date": "2026-01-01", "end_date": "2026-03-31"},
+                }
+                window._current_work_environment_code = lambda: "FPP"
+
+                window.refresh_user_preview()
+
+                summary = window.audit_summary_records.get("MC5-23_AYALON_48")
+                self.assertIsNotNone(summary)
+                assert summary is not None
+                self.assertEqual(summary["finding_records"], 1)
+                details = window.audit_details_by_control.get("MC5-23_AYALON_48")
+                self.assertIsNotNone(details)
+                assert details is not None
+                self.assertEqual(details[0]["STATUS"], "נעול")
+                self.assertEqual(details[0]["TRDAT"], "2026-01-15")
+            finally:
+                window.close()
+
+    def test_developer_sod_finding_excluded_for_locked_developer_outside_period(self) -> None:
         with TemporaryDirectory() as temp_dir:
             base_dir = Path(temp_dir)
             usr02_path = base_dir / "usr02_100.txt"
             usr02_path.write_text(
                 "MANDT;BNAME;UFLAG;TRDAT;LTIME\n"
-                "100;DEVUSER;64;20260101;080000\n",
+                "100;DEVUSER;64;20250101;080000\n",
                 encoding="utf-8",
             )
 
@@ -2769,6 +3274,36 @@ class TestSmoke(unittest.TestCase):
                 self.assertEqual(summary["finding_records"], 0)
                 self.assertEqual(summary["valid_records"], 1)
                 self.assertEqual(summary["total_records"], 1)
+                self.assertNotIn("MC5-23_AYALON_48", window.audit_details_by_control)
+            finally:
+                window.close()
+
+    def test_developer_sod_finding_excluded_for_locked_developer_without_trdat(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            base_dir = Path(temp_dir)
+            usr02_path = base_dir / "usr02_100.txt"
+            usr02_path.write_text(
+                "MANDT;BNAME;UFLAG;TRDAT;LTIME\n"
+                "100;DEVUSER;64;;080000\n",
+                encoding="utf-8",
+            )
+
+            get_qt_app()
+            window = ValidationDesktopApp(base_dir=base_dir)
+            try:
+                window.slot_widgets["USR02"]["selected_paths"] = [str(usr02_path)]
+                window._current_system_settings = lambda: {
+                    "authorized_developers": [{"MANDT": "100", "BNAME": "DEVUSER"}],
+                    "user_review_period": {"start_date": "2026-01-01", "end_date": "2026-03-31"},
+                }
+                window._current_work_environment_code = lambda: "FPP"
+
+                window.refresh_user_preview()
+
+                summary = window.audit_summary_records.get("MC5-23_AYALON_48")
+                self.assertIsNotNone(summary)
+                assert summary is not None
+                self.assertEqual(summary["finding_records"], 0)
                 self.assertNotIn("MC5-23_AYALON_48", window.audit_details_by_control)
             finally:
                 window.close()

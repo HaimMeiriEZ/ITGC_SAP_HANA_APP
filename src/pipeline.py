@@ -2,9 +2,11 @@ from pathlib import Path
 from typing import Iterable
 
 from src.models.validation_result import ValidationIssue, ValidationResult
-from src.readers.excel_reader import ExcelFileReader
-from src.readers.text_reader import TextFileReader
+from src.readers.field_canonicalize import canonicalize_rows_for_profile
+from src.readers.format_detect import detect_tabular_format
 from src.readers.sap_transport_reader import SapTransportReader
+from src.readers.tabular import iter_tabular_batches, read_tabular_rows
+from src.readers.text_reader import TextFileReader
 from src.reporting.excel_report import ExcelReportWriter
 from src.validators.engine import ValidationEngine
 from src.validators.intake_rules import has_intake_issues
@@ -102,7 +104,10 @@ def _process_source_map(
             for path in paths:
                 file_rows = _read_rows(path, source_hint=key)
                 file_row_counts[path.name] = len(file_rows)
-                annotated = _attach_source(file_rows, path)
+                annotated = canonicalize_rows_for_profile(
+                    _attach_source(file_rows, path),
+                    key,
+                )
                 rows.extend(annotated)
                 key_rows.extend(annotated)
             data_map[key] = key_rows
@@ -157,18 +162,29 @@ def _normalize_paths(file_path: str | Path | Iterable[str | Path]) -> list[Path]
 
 
 def _read_rows(path: Path, source_hint: str | None = None) -> list[dict]:
-    """Read rows from a supported export file, choosing the reader by type/slot.
+    """Read rows from a supported export file, choosing the reader by content/slot.
 
     Raises:
-        ValueError: If the file suffix is not supported.
+        ValueError: If the file type/content is not supported.
     """
     suffix = path.suffix.lower()
-    if source_hint in _TRANSPORT_READER_SLOTS and suffix in {".txt", ".csv"}:
+    detected = detect_tabular_format(path)
+
+    # STMS/E070 text logs still use the dedicated transport parser.
+    if source_hint in _TRANSPORT_READER_SLOTS and (
+        suffix in {".txt", ".csv"} or detected == "text"
+    ):
+        # Real spreadsheet content for transport slots should use tabular readers.
+        if detected in {"xlsx", "xls", "html_mime"}:
+            return read_tabular_rows(path)
         return SapTransportReader().read(path)
+
+    if detected in {"text", "xlsx", "xls", "html_mime"}:
+        return read_tabular_rows(path)
+
     if suffix in {".txt", ".csv"}:
         return TextFileReader().read(path)
-    if suffix in {".xlsx", ".xlsm"}:
-        return ExcelFileReader().read(path)
+
     raise ValueError(f"Unsupported file type: {suffix}")
 
 
@@ -193,15 +209,19 @@ def _process_agr1251_in_batches(
 
     for path in paths:
         suffix = path.suffix.lower()
-        if suffix in {".txt", ".csv"}:
-            batches = TextFileReader().read_in_batches(path, chunk_size=AGR_1251_BATCH_SIZE)
-        elif suffix in {".xlsx", ".xlsm"}:
-            batches = ExcelFileReader().read_in_batches(path, chunk_size=AGR_1251_BATCH_SIZE)
+        detected = detect_tabular_format(path)
+        if detected in {"text", "xlsx", "xls", "html_mime"}:
+            batches = iter_tabular_batches(path, chunk_size=AGR_1251_BATCH_SIZE)
+        elif suffix in {".txt", ".csv", ".xlsx", ".xlsm", ".xls"}:
+            batches = iter_tabular_batches(path, chunk_size=AGR_1251_BATCH_SIZE)
         else:
             raise ValueError(f"Unsupported file type: {suffix}")
 
         for batch in batches:
-            annotated_batch = _attach_source(batch, path)
+            annotated_batch = canonicalize_rows_for_profile(
+                _attach_source(batch, path),
+                source_name,
+            )
             if len(sample_rows) < MULTI_FILE_SAMPLE_LIMIT:
                 sample_rows.extend(annotated_batch[: MULTI_FILE_SAMPLE_LIMIT - len(sample_rows)])
 

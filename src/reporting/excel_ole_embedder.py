@@ -69,6 +69,18 @@ def embed_file_in_worksheet(
         return True
     except Exception as exc:
         _logger.exception("Failed to embed OLE object in %s: %s", workbook_path, exc)
+        try:
+            from src.services.process_logger import get_process_logger
+
+            plog = get_process_logger()
+            if plog is not None:
+                plog.fail(
+                    "OLE embed",
+                    f"{workbook_path.name} / {file_path.name}: {exc}",
+                    exc=exc,
+                )
+        except Exception:
+            pass
         return False
     finally:
         if workbook is not None:

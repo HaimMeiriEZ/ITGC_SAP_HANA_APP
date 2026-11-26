@@ -22,7 +22,9 @@ PROFILE_REQUIRED_COLUMNS: dict[str, list[str]] = {
 
 PROFILE_REQUIRED_ANY_GROUPS: dict[str, list[tuple[str, ...]]] = {
     "USERS": [("LAST_SUCCESSFUL_CONNECT", "LAST_SUCCESSFUL_CONNECT_DATE")],
-    "USR02": [("TRDAT", "LTIME")],
+    # TRDAT/LTIME are optional for intake: empty Last Logon Date is valid
+    # (never-logged-in user) and is raised as an audit finding instead.
+    "USR02": [],
     "ADR6_USR21": [],
     "E070": [("AS4DATE", "TRFUNCTION")],
     "RSPARAM": [("PARAMETER", "NAME")],
@@ -36,13 +38,13 @@ PROFILE_OPTIONAL_VALUE_COLUMNS: dict[str, set[str]] = {
 }
 
 PROFILE_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
-    "TRKORR": ("REQUEST", "REQUEST NUMBER", "TRANSPORT REQUEST"),
+    "TRKORR": ("REQUEST", "REQUEST NUMBER", "TRANSPORT REQUEST", "REQUEST/TASK"),
     "STATUS": ("RC", "RETURN CODE", "FUNCTION", "TRFUNCTION"),
     "AS4USER": ("OWNER", "USER", "CREATED BY", "USER NAME"),
     "IMPORT_USER": ("IMPORT USER", "IMPORTED BY", "IMPORTED USER"),
     "AS4DATE": ("DATE", "CHANGE DATE"),
     "TRFUNCTION": ("RC", "RETURN CODE", "FUNCTION", "STATUS"),
-    "MANDT": ("CLT", "CLIENT"),
+    "MANDT": ("CLT", "CLIENT", "CL."),
     "BNAME": ("USER", "USER NAME", "USERNAME"),
     "UNAME": ("USER", "USER NAME", "USERNAME"),
     "USER_NAME": ("USER", "USER NAME", "USERNAME"),
@@ -66,15 +68,35 @@ PROFILE_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "NAME_FIRST": ("FIRST NAME", "GIVEN NAME"),
     "NAME_LAST": ("LAST NAME", "SURNAME", "FAMILY NAME"),
     "NAME_TEXTC": ("FULL NAME", "DISPLAY NAME", "FORMAL NAME"),
-    "COMPANY": ("COMPANY NAME", "ORGANIZATION"),
+    "COMPANY": ("COMPANY NAME", "ORGANIZATION", "COMPANY IN USER'S ADDRESS"),
     "DEPARTMENT": ("DEPARTMENT NAME", "ORG UNIT", "ORGANIZATIONAL UNIT"),
-    "GLTGV": ("VALID FROM",),
-    "GLTGB": ("VALID TO",),
-    "ERDAT": ("CREATION DATE", "CREATED ON", "USER CREATED", "CREATED"),
+    "GLTGV": ("VALID FROM", "USER VALID FROM", "VALID FROM DATE"),
+    "GLTGB": ("VALID TO", "USER VALID TO", "VALID TO DATE"),
+    "ERDAT": (
+        "CREATION DATE",
+        "CREATED ON",
+        "USER CREATED",
+        "CREATED",
+        "CREATION DATE OF USER MASTER",
+        "CREATION DATE OF THE USER MASTER",
+        "CREATION DATE OF THE USER MASTER RECORD",
+    ),
     "USTYP": ("USER TYPE",),
+    "UFLAG": ("USER LOCK STATUS", "LOCK STATUS", "USER LOCK"),
+    "TRDAT": ("LAST LOGON DATE", "LAST LOGIN DATE", "LAST SUCCESSFUL LOGON DATE"),
+    "LTIME": ("LAST LOGON TIME", "LAST LOGIN TIME", "LAST SUCCESSFUL LOGON TIME"),
     "LOCNT": ("NUMBER OF FAILED LOGON ATTEMPTS", "FAILED LOGON ATTEMPTS", "FAILED LOGONS"),
-    "PWDINITIAL": ("PASSWORD INITIAL", "INITIAL PASSWORD", "PWD INITIAL"),
-    "PWDCHGDATE": ("PASSWORD CHANGE DATE", "PWD CHANGE DATE"),
+    "PWDINITIAL": (
+        "PASSWORD INITIAL",
+        "INITIAL PASSWORD",
+        "PWD INITIAL",
+        "INDICATOR: PASSWORD IS INITIAL",
+    ),
+    "PWDCHGDATE": (
+        "PASSWORD CHANGE DATE",
+        "PWD CHANGE DATE",
+        "DATE OF LAST PASSWORD CHANGE",
+    ),
     "PWDSETDATE": ("PASSWORD SET DATE", "PWD SET DATE"),
     "OCOD1": ("PASSWORD",),
     "PASSCODE": ("PASSWORD HASH VALUE", "PASSWORD HASH VALUE (SHA1, 160 BIT)"),
@@ -82,8 +104,8 @@ PROFILE_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "SECURITY_POLICY": ("SECURITY POLICY",),
     "OBJECT": ("AUTH OBJECT", "AUTHORIZATION OBJECT"),
     "FIELD": ("FIELD NAME", "AUTH FIELD"),
-    "LOW": ("LOW VALUE", "FROM", "FROM VALUE"),
-    "HIGH": ("HIGH VALUE", "TO", "TO VALUE"),
+    "LOW": ("LOW VALUE", "FROM", "FROM VALUE", "AUTHORIZATION VALUE"),
+    "HIGH": ("HIGH VALUE", "TO", "TO VALUE", "AUTHORIZATION VALUE__2"),
     "MODDA": ("CHANGE DATE", "MODIFICATION DATE", "MODIFIED DATE"),
     "MODTI": ("CHANGE TIME", "MODIFICATION TIME", "MODIFIED TIME"),
     "MODBE": ("CHANGED BY", "MODIFIED BY", "MODIFIER"),
@@ -94,7 +116,6 @@ PROFILE_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
 PROFILE_STRUCTURE_RULES: dict[str, dict[str, Any]] = {
     "USR02": {
         "required_all": ["BNAME", "UFLAG"],
-        "required_one_of": [("TRDAT", "LTIME")],
         "friendly_name": "USR02",
     },
     "ADR6_USR21": {
@@ -317,17 +338,17 @@ CONTROL_REQUIRED_TABLES: dict[str, str] = {
     "MA1-1&MA7-17_AYALON_2": "טבלה USR02, טבלה ADR6, טבלה USR21",
     "MA1-1_AYALON_5": "טבלה RSPARAM",
     "MA2-2_AYALON_6": "טבלה RSPARAM",
-    "MA3-3_AYALON_14": "טבלה UST04, טבלה USH04",
-    "MA1-1_AYALON_10": "AGR_1251 × AGR_USERS (cross-join)",
-    "MA1-1_AYALON_11": "AGR_1251 × AGR_USERS (cross-join)",
-    "MA1-1_AYALON_12": "AGR_1251 × AGR_USERS (cross-join)",
-    "MA1-1_AYALON_16": "AGR_1251 × AGR_USERS (cross-join)",
-    "MA1-1_AYALON_43": "AGR_1251 × AGR_USERS (cross-join)",
-    "MA1-1_AYALON_45": "AGR_1251 × AGR_USERS (cross-join)",
-    "MA1-1_AYALON_67": "AGR_1251 × AGR_USERS (cross-join)",
-    "MA5.1-13_AYALON_24": "טבלה USR02, AGR_1251 × AGR_USERS (cross-join)",
-    "MA5.3-13_AYALON_25": "טבלה USH04",
-    "MA7-17_AYALON_30": "טבלה USR02, AGR_1251 × AGR_USERS (cross-join)",
+    "MA3-3_AYALON_14": "טבלה UST04, טבלה USH04, טבלה USR02 (העשרת STATUS/USTYP/TRDAT)",
+    "MA1-1_AYALON_10": "AGR_1251 × AGR_USERS (cross-join), טבלה USR02 (העשרת STATUS/USTYP/TRDAT)",
+    "MA1-1_AYALON_11": "AGR_1251 × AGR_USERS (cross-join), טבלה USR02 (העשרת STATUS/USTYP/TRDAT)",
+    "MA1-1_AYALON_12": "AGR_1251 × AGR_USERS (cross-join), טבלה USR02 (העשרת STATUS/USTYP/TRDAT)",
+    "MA1-1_AYALON_16": "AGR_1251 × AGR_USERS (cross-join), טבלה USR02 (העשרת STATUS/USTYP/TRDAT)",
+    "MA1-1_AYALON_43": "AGR_1251 × AGR_USERS (cross-join), טבלה USR02 (העשרת STATUS/USTYP/TRDAT)",
+    "MA1-1_AYALON_45": "AGR_1251 × AGR_USERS (cross-join), טבלה USR02 (העשרת STATUS/USTYP/TRDAT)",
+    "MA1-1_AYALON_67": "AGR_1251 × AGR_USERS (cross-join), טבלה USR02 (העשרת STATUS/USTYP/TRDAT)",
+    "MA5.1-13_AYALON_24": "טבלה USR02 (כולל STATUS/USTYP/TRDAT), AGR_1251 × AGR_USERS (cross-join)",
+    "MA5.3-13_AYALON_25": "טבלה USH04, טבלה USR02 (העשרת STATUS/USTYP/TRDAT)",
+    "MA7-17_AYALON_30": "טבלה USR02 (כולל STATUS/USTYP/TRDAT), AGR_1251 × AGR_USERS (cross-join)",
     "MC5-23_AYALON_48": "טבלה USR02",
 }
 
@@ -349,13 +370,23 @@ CONTROL_VALIDATION_PARAMS: dict[str, list[str]] = {
     ],
     "MA1-1_AYALON_5": ["login/no_automatic_user_sapstar"],
     "MC7-25_AYALON_44": ["משתמשי TR בטבלת E070 / STMS"],
-    "MA3-3_AYALON_14": ["SAP_ALL", "SAP_NEW", "S_A.SYSTEM"],
+    "MA3-3_AYALON_14": [
+        "SAP_ALL",
+        "SAP_NEW",
+        "S_A.SYSTEM",
+        "USR02.UFLAG/STATUS",
+        "USR02.USTYP",
+        "USR02.TRDAT",
+    ],
     "MA1-1_AYALON_10": [
         "S_TCODE/SU01, SU10",
         "S_USER_PRO/ACTVT (01,02)",
         "S_USER_AGR/ACTVT (01,02)",
         "S_USER_AUT/ACTVT (01,02)",
         "S_USER_GRP/ACTVT (01,02)",
+        "USR02.UFLAG/STATUS",
+        "USR02.USTYP",
+        "USR02.TRDAT",
     ],
     "MA1-1_AYALON_11": [
         "S_TCODE/PFCG",
@@ -363,10 +394,16 @@ CONTROL_VALIDATION_PARAMS: dict[str, list[str]] = {
         "S_USER_TCD, S_USER_VAL (ACTVT 01,02)",
         "S_DEVELOP/OBJTYPE=ACGR",
         "S_USER_ADM/ACTVT=01",
+        "USR02.UFLAG/STATUS",
+        "USR02.USTYP",
+        "USR02.TRDAT",
     ],
     "MA1-1_AYALON_12": [
         "S_PROGRAM/P_GROUP=RSCDOK99",
         "S_PROGRAM/P_ACTION=SUB",
+        "USR02.UFLAG/STATUS",
+        "USR02.USTYP",
+        "USR02.TRDAT",
     ],
     "MA1-1_AYALON_16": [
         "S_TCODE/SE16, SM30, SM31, SE16N, SE17, SM38, SE37",
@@ -374,12 +411,18 @@ CONTROL_VALIDATION_PARAMS: dict[str, list[str]] = {
         "S_TABU_NAM (כל טבלה)",
         "S_TABU_CLI/CLIIDMAINT=X",
         "S_DATASET/ACTVT (06,34)",
+        "USR02.UFLAG/STATUS",
+        "USR02.USTYP",
+        "USR02.TRDAT",
     ],
     "MA1-1_AYALON_43": [
         "S_TCODE/STMS, STMS_IMPORT, SCC4",
         "S_TABU_DIS/DICBERCLS=SS",
         "S_TRANSPORT/ACTVT (01,02,50,60,06,43)",
         "S_CTS_ADMI/CTS_ADMFCT (IMPT,IMPA,IMP*)",
+        "USR02.UFLAG/STATUS",
+        "USR02.USTYP",
+        "USR02.TRDAT",
     ],
     "MA1-1_AYALON_45": [
         "S_TCODE/SE38, SA38, SE80, ST05",
@@ -387,6 +430,9 @@ CONTROL_VALIDATION_PARAMS: dict[str, list[str]] = {
         "S_DEVELOP/ACTVT (01,02)",
         "S_PROGRAM/P_ACTION=SUB, P_GROUP=*",
         "S_ADMI_FCD=PADM",
+        "USR02.UFLAG/STATUS",
+        "USR02.USTYP",
+        "USR02.TRDAT",
     ],
     "MA1-1_AYALON_67": [
         "S_TCODE/SM36, SE36, SE37, SM36WIZ",
@@ -394,6 +440,9 @@ CONTROL_VALIDATION_PARAMS: dict[str, list[str]] = {
         "S_BTCH_JOB/JOBACTION (DELE,RELE,PROT)",
         "S_BTCH_NAM/BTCUNAME",
         "S_BTCH_MONI/BSCAKTI (DELE,RELE)",
+        "USR02.UFLAG/STATUS",
+        "USR02.USTYP",
+        "USR02.TRDAT",
     ],
     "MA1-1&MA7-17_AYALON_2": [
         "USR02.BNAME, USR02.GLTGB, USR02.TRDAT",
@@ -402,11 +451,24 @@ CONTROL_VALIDATION_PARAMS: dict[str, list[str]] = {
     ],
     "MA5.1-13_AYALON_24": [
         "USR02.ERDAT / USR02.GLTGV (תאריך הקמת משתמש)",
+        "USR02.UFLAG/STATUS",
+        "USR02.USTYP",
+        "USR02.TRDAT",
         "AGR_USERS.FROM_DAT / AGR_USERS.TO_DAT (תאריך שיוך רול)",
         "AGR_1251.OBJECT / FIELD / LOW / HIGH",
     ],
-    "MA5.3-13_AYALON_25": ["USH04.PROFS (שינוי פרופיל)"],
-    "MA7-17_AYALON_30": ["USR02 + AGR_1251 × AGR_USERS"],
+    "MA5.3-13_AYALON_25": [
+        "USH04.PROFS (שינוי פרופיל)",
+        "USR02.UFLAG/STATUS",
+        "USR02.USTYP",
+        "USR02.TRDAT",
+    ],
+    "MA7-17_AYALON_30": [
+        "USR02 + AGR_1251 × AGR_USERS",
+        "USR02.UFLAG/STATUS",
+        "USR02.USTYP",
+        "USR02.TRDAT",
+    ],
     "MC5-23_AYALON_48": ["USR02.USTYP, רשימת מפתחות מורשים"],
 }
 
@@ -415,26 +477,65 @@ CONTROL_FILTER_CRITERIA: dict[str, str] = {
     "MC7-25_AYALON_44": "סינון רשומות בטבלת E070/STMS לפי שדה משתמש שביצע Import לסביבת ייצור, והשוואה לרשימת המורשים שהוגדרה בהגדרות המערכת.",
     "MA1-1_AYALON_5": "סינון רשומת הפרמטר login/no_automatic_user_sapstar והשוואת הערך לערך הנדרש (1).",
     "MA2-2_AYALON_6": "סינון 11 הפרמטרים הרלוונטיים בלבד מתוך RSPARAM/TPFET, והשוואת ערכיהם לערכי הסף שהוגדרו במסך 'הגדרות מערכת לביקורת'.",
-    "MA3-3_AYALON_14": "סינון רשומות מ-UST04/USH04 שהפרופיל המוקצה הוא {profiles}.",
-    "MA1-1_AYALON_10": "סינון רולים (AGR_NAME) שמכילים את אובייקטי ההרשאה לניהול משתמשים, ומשם מיפוי המשתמשים (UNAME) דרך AGR_USERS.",
-    "MA1-1_AYALON_11": "סינון רולים שמכילים את אובייקטי ההרשאה לניהול הרשאות (PFCG וכו'), ומיפוי משתמשים דרך AGR_USERS.",
-    "MA1-1_AYALON_12": "סינון רולים שמכילים AT-once את שני הקריטריונים: S_PROGRAM/P_GROUP=RSCDOK99 וגם S_PROGRAM/P_ACTION=SUB.",
-    "MA1-1_AYALON_16": "סינון רולים עם אובייקטי הרשאה לניהול נתונים, מיפוי המשתמשים דרך AGR_USERS.",
-    "MA1-1_AYALON_43": "סינון רולים עם הרשאות העברת שינויים (STMS/SCC4/S_TRANSPORT/S_CTS_ADMI), מיפוי משתמשים דרך AGR_USERS.",
-    "MA1-1_AYALON_45": "סינון רולים עם הרשאות DEBUG, מיפוי משתמשים דרך AGR_USERS.",
-    "MA1-1_AYALON_67": "סינון רולים עם הרשאות ניהול ג'ובים, מיפוי משתמשים דרך AGR_USERS.",
+    "MA3-3_AYALON_14": (
+        "סינון רשומות מ-UST04/USH04 שהפרופיל המוקצה הוא {profiles}; "
+        "העשרת STATUS/USTYP/TRDAT מ-USR02 לפי MANDT+BNAME; "
+        "משתמשים נעולים נכללים בממצאים רק כאשר TRDAT קיים ובתוך user_review_period."
+    ),
+    "MA1-1_AYALON_10": (
+        "סינון רולים (AGR_NAME) שמכילים את אובייקטי ההרשאה לניהול משתמשים, ומשם מיפוי המשתמשים (UNAME) דרך AGR_USERS; "
+        "העשרת STATUS/USTYP/TRDAT מ-USR02 לפי MANDT+UNAME; "
+        "משתמשים נעולים נכללים בממצאים רק כאשר TRDAT קיים ובתוך user_review_period."
+    ),
+    "MA1-1_AYALON_11": (
+        "סינון רולים שמכילים את אובייקטי ההרשאה לניהול הרשאות (PFCG וכו'), ומיפוי משתמשים דרך AGR_USERS; "
+        "העשרת STATUS/USTYP/TRDAT מ-USR02 לפי MANDT+UNAME; "
+        "משתמשים נעולים נכללים בממצאים רק כאשר TRDAT קיים ובתוך user_review_period."
+    ),
+    "MA1-1_AYALON_12": (
+        "סינון רולים שמכילים At-once את שני הקריטריונים: S_PROGRAM/P_GROUP=RSCDOK99 וגם S_PROGRAM/P_ACTION=SUB; "
+        "העשרת STATUS/USTYP/TRDAT מ-USR02 לפי MANDT+UNAME; "
+        "משתמשים נעולים נכללים בממצאים רק כאשר TRDAT קיים ובתוך user_review_period."
+    ),
+    "MA1-1_AYALON_16": (
+        "סינון רולים עם אובייקטי הרשאה לניהול נתונים, מיפוי המשתמשים דרך AGR_USERS; "
+        "העשרת STATUS/USTYP/TRDAT מ-USR02 לפי MANDT+UNAME; "
+        "משתמשים נעולים נכללים בממצאים רק כאשר TRDAT קיים ובתוך user_review_period."
+    ),
+    "MA1-1_AYALON_43": (
+        "סינון רולים עם הרשאות העברת שינויים (STMS/SCC4/S_TRANSPORT/S_CTS_ADMI), מיפוי משתמשים דרך AGR_USERS; "
+        "העשרת STATUS/USTYP/TRDAT מ-USR02 לפי MANDT+UNAME; "
+        "משתמשים נעולים נכללים בממצאים רק כאשר TRDAT קיים ובתוך user_review_period."
+    ),
+    "MA1-1_AYALON_45": (
+        "סינון רולים עם הרשאות DEBUG, מיפוי משתמשים דרך AGR_USERS; "
+        "העשרת STATUS/USTYP/TRDAT מ-USR02 לפי MANDT+UNAME; "
+        "משתמשים נעולים נכללים בממצאים רק כאשר TRDAT קיים ובתוך user_review_period."
+    ),
+    "MA1-1_AYALON_67": (
+        "סינון רולים עם הרשאות ניהול ג'ובים, מיפוי משתמשים דרך AGR_USERS; "
+        "העשרת STATUS/USTYP/TRDAT מ-USR02 לפי MANDT+UNAME; "
+        "משתמשים נעולים נכללים בממצאים רק כאשר TRDAT קיים ובתוך user_review_period."
+    ),
     "MA1-1&MA7-17_AYALON_2": "סינון משתמשים פעילים מ-USR02 (לפי GLTGB/USTYP), הוספת מידע אימייל מ-ADR6/USR21, וזיהוי ממצאים לפי כללי השלמת סקירת המשתמשים.",
     "MA5.1-13_AYALON_24": (
         "סינון משתמשים חדשים מ-USR02 שתאריך הקמתם (ERDAT/GLTGV) חל בתקופת הביקורת; "
+        "הצגת STATUS/USTYP/TRDAT מ-USR02; "
         "צירוף שיוכי רולים מ-AGR_USERS עם FROM_DAT בתקופה (ולאחר מכן AGR_1251 לפי AGR_NAME); "
         "סימון השיוך הראשוני למשתמש; "
-        "אם תאריכי שיוך חסרים — הצגת כל הרולים הנוכחיים עם הערה בנייר העבודה."
+        "אם תאריכי שיוך חסרים — הצגת כל הרולים הנוכחיים עם הערה בנייר העבודה; "
+        "משתמשים נעולים נכללים בממצאים רק כאשר TRDAT קיים ובתוך user_review_period."
     ),
-    "MA5.3-13_AYALON_25": "סינון רשומות USH04 בהן שדה PROFS השתנה במהלך תקופת הביקורת.",
+    "MA5.3-13_AYALON_25": (
+        "סינון רשומות USH04 בהן שדה PROFS השתנה במהלך תקופת הביקורת; "
+        "העשרת STATUS/USTYP/TRDAT מ-USR02 לפי MANDT+BNAME; "
+        "משתמשים נעולים נכללים בממצאים רק כאשר TRDAT קיים ובתוך user_review_period."
+    ),
     "MA7-17_AYALON_30": (
-        "סינון משתמשים פעילים מ-USR02 (TRDAT בתקופה או חפיפת GLTGV–GLTGB); "
-        "זיהוי ראשוני של משתמשים פעילים עם פרופילים חזקים (UST04/USH04, MA3-3); "
-        "לאחר מכן פירוט הרשאות AGR למשתמשים פעילים ללא פרופיל חזק."
+        "סינון אוכלוסיית USR02 לפי סטטוס בלבד: משתמש פעיל נכלל תמיד; "
+        "משתמש נעול נכלל רק כאשר TRDAT קיים ובתוך user_review_period; "
+        "גיליון משתמשים עם פרופילים חזקים זהה לממצאי MA3-3; "
+        "פירוט הרשאות AGR למשתמשים באוכלוסייה ללא פרופיל חזק."
     ),
     "MC5-23_AYALON_48": "זיהוי מפתחים פעילים בסביבת ייצור על-ידי חיתוך USR02 (משתמשים פעילים) עם רשימת המפתחות שהוגדרה.",
 }
@@ -676,6 +777,41 @@ def get_column_aliases(candidate: str) -> list[str]:
 
 def matches_column_alias(available_columns: set[str], candidate: str) -> bool:
     return any(alias in available_columns for alias in get_column_aliases(candidate))
+
+
+def get_row_field_value(row: dict[str, Any], *candidates: str) -> str:
+    """Return the first non-empty cell matching any technical name or alias."""
+    normalized_row = {
+        str(key).strip().upper(): value
+        for key, value in row.items()
+        if not str(key).startswith("__")
+    }
+    for candidate in candidates:
+        for alias in get_column_aliases(candidate):
+            if alias not in normalized_row:
+                continue
+            value = normalized_row[alias]
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                return text
+    return ""
+
+
+def resolve_user_creation_date_raw(row: dict[str, Any]) -> tuple[str, str]:
+    """Resolve USR02 creation date raw value: prefer ERDAT, else GLTGV.
+
+    Returns ``(field_used, raw_value)``. ``field_used`` is empty when neither
+    field is present (caller still needs to parse the raw value).
+    """
+    erdat_raw = get_row_field_value(row, "ERDAT")
+    if erdat_raw:
+        return "ERDAT", erdat_raw
+    gltgv_raw = get_row_field_value(row, "GLTGV")
+    if gltgv_raw:
+        return "GLTGV", gltgv_raw
+    return "", ""
 
 
 def detect_validation_profile(source_name: str | None, rows: list[dict[str, Any]]) -> str | None:
