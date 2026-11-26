@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import copy
@@ -74,6 +75,14 @@ from src.readers.field_canonicalize import canonicalize_rows_for_profile
 from src.readers.tabular import read_tabular_rows
 from src.reporting.excel_report import ExcelReportWriter
 from src.reporting.working_paper_report import write_control_working_paper
+from src.services.company_branding_service import (
+    DEFAULT_COMPANY_FULL_NAME,
+    DEFAULT_COMPANY_SHORT_CODE,
+    branding_logo_destination,
+    display_control_id,
+    normalize_company_short_code,
+    validate_company_short_code,
+)
 from src.services.audit_service import (
     build_audit_detail_row,
     build_audit_detail_values,
@@ -468,6 +477,21 @@ class _FilterableHeaderView(QHeaderView):
 class ValidationDesktopApp(QMainWindow):
     USER_PREVIEW_SLOTS = {"USR02", "ADR6_USR21"}
 
+    # Working papers that join/enrich user rows from USR02 (STATUS/USTYP/TRDAT + IPE).
+    USR02_ENRICHMENT_WP_CONTROLS = frozenset({
+        "MA3-3_AYALON_14",
+        "MA1-1_AYALON_10",
+        "MA1-1_AYALON_11",
+        "MA1-1_AYALON_12",
+        "MA1-1_AYALON_16",
+        "MA1-1_AYALON_43",
+        "MA1-1_AYALON_45",
+        "MA1-1_AYALON_67",
+        "MA5.1-13_AYALON_24",
+        "MA5.3-13_AYALON_25",
+        "MA7-17_AYALON_30",
+    })
+
     MULTI_FILE_SLOTS = {
         "USR02",
         "ADR6_USR21",
@@ -710,6 +734,7 @@ class ValidationDesktopApp(QMainWindow):
     }
 
     SETTINGS_SECTION_DEPENDENCIES = {
+        "audited_company": set(),
         "user_review_period": set(),
         "authorized_stms_users": set(),
         "super_users": set(),
@@ -808,6 +833,8 @@ class ValidationDesktopApp(QMainWindow):
         self.validation_thread: QThread | None = None
         self.validation_worker: SlotValidationWorker | None = None
         self._allow_user_preview_persistence = base_dir is not None or "unittest" not in sys.modules
+        if self._allow_user_preview_persistence:
+            self.ipe_evidence_data = self.ipe_repository.load()
         self._compensating_controls_table_layout: dict[str, Any] = (
             self._load_compensating_controls_table_layout()
         )
@@ -827,6 +854,7 @@ class ValidationDesktopApp(QMainWindow):
         self._slot_control_mapping: dict[str, list[str]] = dict(SLOT_DEFAULT_CONTROLS)
         self._configure_window()
         self._build_ui()
+        self._restore_slot_intake_state()
         self._populate_all_slot_thumbnails()
         self._load_system_settings_into_form(
             self._current_system_settings(),
@@ -849,6 +877,92 @@ class ValidationDesktopApp(QMainWindow):
         if normalized_text and re.search(r"[\u0590-\u05FF]", normalized_text):
             return f"\u202B{normalized_text}\u202C"
         return normalized_text
+
+    # Readable calendar popup styling (month/year header must stay dark on light bg).
+    _CALENDAR_POPUP_STYLE = """
+        QCalendarWidget {
+            background-color: #ffffff;
+            color: #16325c;
+            border: 1px solid #c7cfda;
+        }
+        QCalendarWidget QWidget {
+            background-color: #ffffff;
+            color: #16325c;
+        }
+        QCalendarWidget QWidget#qt_calendar_navigationbar {
+            background-color: #eef3fc;
+            border-bottom: 1px solid #c7cfda;
+        }
+        QCalendarWidget QToolButton {
+            color: #16325c;
+            background-color: #eef3fc;
+            border: 1px solid transparent;
+            border-radius: 4px;
+            padding: 4px 8px;
+            font-weight: bold;
+            min-width: 0px;
+        }
+        QCalendarWidget QToolButton:hover {
+            background-color: #dbe7f8;
+            border: 1px solid #b7c4d8;
+            color: #16325c;
+        }
+        QCalendarWidget QToolButton:pressed {
+            background-color: #c5d8f0;
+            color: #16325c;
+        }
+        QCalendarWidget QToolButton::menu-indicator {
+            image: none;
+            width: 0px;
+        }
+        QCalendarWidget QMenu {
+            background-color: #ffffff;
+            color: #16325c;
+            border: 1px solid #b7c4d8;
+        }
+        QCalendarWidget QMenu::item {
+            color: #16325c;
+            background-color: #ffffff;
+            padding: 4px 16px;
+        }
+        QCalendarWidget QMenu::item:selected {
+            background-color: #1f4e79;
+            color: #ffffff;
+        }
+        QCalendarWidget QSpinBox {
+            background-color: #ffffff;
+            color: #16325c;
+            border: 1px solid #b7c4d8;
+            border-radius: 4px;
+            padding: 2px 4px;
+            selection-background-color: #1f4e79;
+            selection-color: #ffffff;
+        }
+        QCalendarWidget QAbstractItemView {
+            background-color: #ffffff;
+            color: #16325c;
+            selection-background-color: #1f4e79;
+            selection-color: #ffffff;
+            outline: none;
+        }
+        QCalendarWidget QAbstractItemView:enabled {
+            color: #16325c;
+            background-color: #ffffff;
+            selection-background-color: #1f4e79;
+            selection-color: #ffffff;
+        }
+        QCalendarWidget QAbstractItemView:disabled {
+            color: #9aa3b2;
+        }
+    """
+
+    @classmethod
+    def _apply_date_edit_calendar_style(cls, date_edit: QDateEdit) -> None:
+        """Apply high-contrast styling to the popup calendar of a QDateEdit."""
+        calendar = date_edit.calendarWidget()
+        if calendar is None:
+            return
+        calendar.setStyleSheet(cls._CALENDAR_POPUP_STYLE)
 
     def _configure_window(self) -> None:
         self.setWindowTitle(self.format_rtl_text("כלי להערכת בקרות ITGC בסביבת SAP HANA APP"))
@@ -1547,6 +1661,7 @@ class ValidationDesktopApp(QMainWindow):
                         extraction_date_edit.setPlaceholderText("YYYY-MM-DD")
                         extraction_date_edit.setMinimumHeight(32)
                         extraction_date_edit.setMaximumWidth(170)
+                        extraction_date_edit.editingFinished.connect(self._persist_slot_intake_state)
 
                         extraction_date_row = QWidget()
                         extraction_date_row.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
@@ -1986,6 +2101,46 @@ class ValidationDesktopApp(QMainWindow):
                 background-color: #f5f8ff;
                 border: 1px solid #b7c4d8;
                 selection-background-color: #dbe7f8;
+            }
+            QCalendarWidget {
+                background-color: #ffffff;
+                color: #16325c;
+            }
+            QCalendarWidget QToolButton {
+                color: #16325c;
+                background-color: #eef3fc;
+                border: 1px solid transparent;
+                border-radius: 4px;
+                padding: 4px 8px;
+                font-weight: bold;
+                min-width: 0px;
+            }
+            QCalendarWidget QToolButton:hover {
+                background-color: #dbe7f8;
+                border: 1px solid #b7c4d8;
+                color: #16325c;
+            }
+            QCalendarWidget QMenu {
+                background-color: #ffffff;
+                color: #16325c;
+            }
+            QCalendarWidget QMenu::item {
+                color: #16325c;
+                background-color: #ffffff;
+            }
+            QCalendarWidget QMenu::item:selected {
+                background-color: #1f4e79;
+                color: #ffffff;
+            }
+            QCalendarWidget QSpinBox {
+                background-color: #ffffff;
+                color: #16325c;
+            }
+            QCalendarWidget QAbstractItemView:enabled {
+                color: #16325c;
+                background-color: #ffffff;
+                selection-background-color: #1f4e79;
+                selection-color: #ffffff;
             }
             """
         )
@@ -2909,6 +3064,11 @@ class ValidationDesktopApp(QMainWindow):
         # Ensure the row itself is aligned right in the parent layout
         self.settings_layout.addWidget(buttons_row, alignment=Qt.AlignmentFlag.AlignRight)
 
+        company_group, company_unavailable_label = self._build_audited_company_section()
+        self.settings_layout.addWidget(company_group)
+        self.system_settings_sections["audited_company"] = company_group
+        self.system_settings_unavailable_labels["audited_company"] = company_unavailable_label
+
         review_group, review_layout, review_unavailable_label = self._build_settings_group(
             "טווח תקופת הביקורת",
         )
@@ -2917,10 +3077,12 @@ class ValidationDesktopApp(QMainWindow):
         start_widget.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
         start_widget.setDisplayFormat("yyyy-MM-dd")
         start_widget.setCalendarPopup(True)
+        self._apply_date_edit_calendar_style(start_widget)
         end_widget = QDateEdit()
         end_widget.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
         end_widget.setDisplayFormat("yyyy-MM-dd")
         end_widget.setCalendarPopup(True)
+        self._apply_date_edit_calendar_style(end_widget)
 
         self.system_settings_widgets["user_review_period.start_date"] = start_widget
         self.system_settings_widgets["user_review_period.end_date"] = end_widget
@@ -3146,6 +3308,110 @@ class ValidationDesktopApp(QMainWindow):
         layout.addWidget(unavailable_label)
         return group, layout, unavailable_label
 
+    def _build_audited_company_section(self) -> tuple[QGroupBox, QLabel]:
+        group, layout, unavailable_label = self._build_settings_group(
+            "חברה מבוקרת",
+            "שם מלא לכותרת ניירות העבודה, קיצור להחלפת AYALON במזהי בקרה (תצוגה/ייצוא), ולוגו לכותרת גיליון פרטי הבקרה.",
+        )
+
+        full_name_edit = QLineEdit()
+        full_name_edit.setPlaceholderText(self.format_ui_rtl_text('למשל: איילון חברה לביטוח בע"מ'))
+        self.system_settings_widgets["audited_company_full_name"] = full_name_edit
+        layout.addWidget(QLabel(self.format_ui_rtl_text("שם מלא:")))
+        layout.addWidget(full_name_edit)
+
+        short_code_edit = QLineEdit()
+        short_code_edit.setPlaceholderText("AYALON")
+        short_code_edit.setMaxLength(32)
+        self.system_settings_widgets["audited_company_short_code"] = short_code_edit
+        layout.addWidget(QLabel(self.format_ui_rtl_text("קיצור (מחליף AYALON בתצוגה/ייצוא):")))
+        layout.addWidget(short_code_edit)
+
+        logo_path_edit = QLineEdit()
+        logo_path_edit.setReadOnly(True)
+        logo_path_edit.setPlaceholderText(self.format_ui_rtl_text("לא נבחר לוגו"))
+        self.system_settings_widgets["audited_company_logo_path"] = logo_path_edit
+
+        logo_preview = QLabel()
+        logo_preview.setMinimumHeight(40)
+        logo_preview.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.system_settings_widgets["audited_company_logo_preview"] = logo_preview
+
+        logo_buttons = QWidget()
+        logo_buttons_layout = QHBoxLayout(logo_buttons)
+        logo_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        logo_buttons_layout.setSpacing(8)
+        logo_buttons_layout.addStretch(1)
+        choose_logo_btn = QPushButton(self.format_ui_rtl_text("בחר לוגו…"))
+        remove_logo_btn = QPushButton(self.format_ui_rtl_text("הסר לוגו"))
+        choose_logo_btn.clicked.connect(self._choose_audited_company_logo)
+        remove_logo_btn.clicked.connect(self._clear_audited_company_logo)
+        logo_buttons_layout.addWidget(remove_logo_btn)
+        logo_buttons_layout.addWidget(choose_logo_btn)
+
+        layout.addWidget(QLabel(self.format_ui_rtl_text("לוגו לנייר עבודה:")))
+        layout.addWidget(logo_path_edit)
+        layout.addWidget(logo_preview)
+        layout.addWidget(logo_buttons)
+        return group, unavailable_label
+
+    def _update_audited_company_logo_preview(self, logo_path: str) -> None:
+        preview = self.system_settings_widgets.get("audited_company_logo_preview")
+        path_edit = self.system_settings_widgets.get("audited_company_logo_path")
+        if isinstance(path_edit, QLineEdit):
+            path_edit.setText(logo_path or "")
+        if not isinstance(preview, QLabel):
+            return
+        if logo_path and Path(logo_path).exists():
+            pixmap = QPixmap(logo_path)
+            if not pixmap.isNull():
+                preview.setPixmap(
+                    pixmap.scaledToHeight(40, Qt.TransformationMode.SmoothTransformation)
+                )
+                preview.setText("")
+                return
+        preview.clear()
+        preview.setText(self.format_ui_rtl_text("אין תצוגה מקדימה"))
+
+    def _choose_audited_company_logo(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            self.format_ui_rtl_text("בחירת לוגו חברה"),
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp);;All files (*.*)",
+        )
+        if not chosen:
+            return
+        source = Path(chosen)
+        try:
+            destination = branding_logo_destination(self.config.output_dir, source)
+            shutil.copy2(source, destination)
+            self._update_audited_company_logo_preview(str(destination))
+        except Exception as error:
+            QMessageBox.critical(
+                self,
+                "שגיאה",
+                f"לא ניתן לשמור את קובץ הלוגו.\n\n{error}",
+            )
+
+    def _clear_audited_company_logo(self) -> None:
+        self._update_audited_company_logo_preview("")
+
+    def _default_company_logo_path(self, *, force_restore: bool = False) -> str:
+        """Copy bundled Ayalon logo into output/branding and return that path."""
+        try:
+            source = Path(resource_path("src", "ui", "assets", "ayalon_logo.png"))
+            if not source.exists():
+                source = Path(__file__).parent / "assets" / "ayalon_logo.png"
+            if not source.exists():
+                return ""
+            destination = branding_logo_destination(self.config.output_dir, source)
+            if force_restore or not destination.exists():
+                shutil.copy2(source, destination)
+            return str(destination)
+        except Exception:
+            return ""
+
     def _build_super_users_section(self) -> tuple[QGroupBox, QTableWidget, QLabel]:
         group, layout, unavailable_label = self._build_settings_group(
             "מורשי STMS / ניהול שינויים",
@@ -3247,8 +3513,13 @@ class ValidationDesktopApp(QMainWindow):
     def _system_settings_path(self) -> Path:
         return self.ui_state_repository.system_settings_path()
 
-    def _default_system_settings(self) -> dict[str, Any]:
+    def _default_system_settings(self, *, force_restore_logo: bool = False) -> dict[str, Any]:
         return {
+            "audited_company_full_name": DEFAULT_COMPANY_FULL_NAME,
+            "audited_company_short_code": DEFAULT_COMPANY_SHORT_CODE,
+            "audited_company_logo_path": self._default_company_logo_path(
+                force_restore=force_restore_logo
+            ),
             "work_environment": "FPP",
             "generic_users": ["SAP", "DDIC", "TMSADM", "SAPCPIC"],
             "authorized_stms_users": [],
@@ -3308,6 +3579,22 @@ class ValidationDesktopApp(QMainWindow):
 
     def _load_system_settings_into_form(self, settings: dict[str, Any], load_review_period: bool = True) -> None:
         settings = settings or self._default_system_settings()
+
+        full_name_widget = self.system_settings_widgets.get("audited_company_full_name")
+        if isinstance(full_name_widget, QLineEdit):
+            full_name_widget.setText(
+                str(settings.get("audited_company_full_name", DEFAULT_COMPANY_FULL_NAME) or "")
+            )
+        short_code_widget = self.system_settings_widgets.get("audited_company_short_code")
+        if isinstance(short_code_widget, QLineEdit):
+            short_code_widget.setText(
+                normalize_company_short_code(
+                    settings.get("audited_company_short_code", DEFAULT_COMPANY_SHORT_CODE)
+                )
+            )
+        self._update_audited_company_logo_preview(
+            str(settings.get("audited_company_logo_path", "") or "").strip()
+        )
 
         selected_environment = self._normalize_work_environment_code(settings.get("work_environment", "FPP"))
         if hasattr(self, "work_environment_combo") and isinstance(self.work_environment_combo, QComboBox):
@@ -3431,6 +3718,19 @@ class ValidationDesktopApp(QMainWindow):
 
         settings = copy.deepcopy(self._current_system_settings())
         default_settings = self._default_system_settings()
+
+        full_name_widget = self.system_settings_widgets.get("audited_company_full_name")
+        settings["audited_company_full_name"] = (
+            full_name_widget.text().strip() if isinstance(full_name_widget, QLineEdit) else DEFAULT_COMPANY_FULL_NAME
+        )
+        short_code_widget = self.system_settings_widgets.get("audited_company_short_code")
+        short_raw = short_code_widget.text() if isinstance(short_code_widget, QLineEdit) else DEFAULT_COMPANY_SHORT_CODE
+        settings["audited_company_short_code"] = validate_company_short_code(short_raw)
+        logo_path_widget = self.system_settings_widgets.get("audited_company_logo_path")
+        settings["audited_company_logo_path"] = (
+            logo_path_widget.text().strip() if isinstance(logo_path_widget, QLineEdit) else ""
+        )
+
         settings["work_environment"] = self._current_work_environment_code()
 
         generic_users_editor = self.system_settings_widgets.get("generic_users")
@@ -3578,6 +3878,25 @@ class ValidationDesktopApp(QMainWindow):
             # Avoid interrupting the user flow if persistence fails.
             pass
 
+    def _current_company_short_code(self) -> str:
+        settings = self._current_system_settings()
+        return normalize_company_short_code(
+            settings.get("audited_company_short_code", DEFAULT_COMPANY_SHORT_CODE)
+        )
+
+    def _current_company_full_name(self) -> str:
+        settings = self._current_system_settings()
+        return str(
+            settings.get("audited_company_full_name", DEFAULT_COMPANY_FULL_NAME) or ""
+        ).strip()
+
+    def _current_company_logo_path(self) -> str:
+        settings = self._current_system_settings()
+        return str(settings.get("audited_company_logo_path", "") or "").strip()
+
+    def _display_control_id(self, control_id: str) -> str:
+        return display_control_id(control_id, self._current_company_short_code())
+
     def _save_system_settings(self) -> None:
         try:
             settings = self._collect_system_settings_from_form()
@@ -3593,7 +3912,7 @@ class ValidationDesktopApp(QMainWindow):
             QMessageBox.critical(self, "שגיאת הגדרות", f"לא ניתן לשמור את הגדרות המערכת.\n\n{error}")
 
     def _reset_system_settings_form(self) -> None:
-        defaults = self._default_system_settings()
+        defaults = self._default_system_settings(force_restore_logo=True)
         self._load_system_settings_into_form(defaults)
         self._apply_system_settings_availability()
 
@@ -4137,6 +4456,7 @@ class ValidationDesktopApp(QMainWindow):
             self.refresh_user_preview()
         self._apply_system_settings_availability()
         self._update_slot_ipe_indicator(slot_key)
+        self._persist_slot_intake_state()
 
     def clear_last_loaded_slot(self) -> None:
         while self.load_history:
@@ -4284,6 +4604,7 @@ class ValidationDesktopApp(QMainWindow):
             if slot_key in self.USER_PREVIEW_SLOTS:
                 self.refresh_user_preview()
             self._apply_system_settings_availability()
+            self._persist_slot_intake_state()
 
     def _parse_required_columns(self, raw_value: str | None = None) -> list[str]:
         value = self.required_columns_edit.text() if raw_value is None else raw_value
@@ -4392,6 +4713,132 @@ class ValidationDesktopApp(QMainWindow):
         if not isinstance(candidate_directory, Path) or not candidate_directory.exists() or not candidate_directory.is_dir():
             candidate_directory = self.config.input_dir
         return str(candidate_directory)
+
+    def _collect_slot_intake_state(self) -> dict[str, Any]:
+        slots: dict[str, dict[str, Any]] = {}
+        for slot_key, widget_data in self.slot_widgets.items():
+            paths = [
+                str(path).strip()
+                for path in list(widget_data.get("selected_paths", []) or [])
+                if str(path).strip()
+            ]
+            date_edit = widget_data.get("extraction_date_edit")
+            extraction_date = ""
+            if isinstance(date_edit, QLineEdit):
+                extraction_date = date_edit.text().strip()
+            slots[slot_key] = {
+                "selected_paths": paths,
+                "extraction_date": extraction_date,
+            }
+        return {"slots": slots}
+
+    def _persist_slot_intake_state(self) -> None:
+        try:
+            self.ui_state_repository.save_slot_intake_state(
+                self._allow_user_preview_persistence,
+                self._collect_slot_intake_state(),
+            )
+        except Exception:
+            # Never interrupt the user flow if persistence fails.
+            return
+
+    def _restore_slot_intake_state(self) -> None:
+        """Restore slot paths and extraction dates into the UI without loading file data."""
+        if not self._allow_user_preview_persistence:
+            return
+        try:
+            state = self.ui_state_repository.load_slot_intake_state(
+                self._allow_user_preview_persistence
+            )
+        except Exception:
+            return
+
+        slots = state.get("slots", {}) if isinstance(state, dict) else {}
+        if not isinstance(slots, dict):
+            return
+
+        missing_paths: list[str] = []
+        for slot_key, entry in slots.items():
+            widget_data = self.slot_widgets.get(slot_key)
+            if widget_data is None or not isinstance(entry, dict):
+                continue
+
+            extraction_date = str(entry.get("extraction_date", "") or "").strip()
+            date_edit = widget_data.get("extraction_date_edit")
+            if extraction_date and isinstance(date_edit, QLineEdit):
+                date_edit.blockSignals(True)
+                date_edit.setText(extraction_date)
+                date_edit.blockSignals(False)
+
+            saved_paths = [
+                str(path).strip()
+                for path in list(entry.get("selected_paths", []) or [])
+                if str(path).strip()
+            ]
+            if not saved_paths:
+                continue
+
+            existing_paths = [path for path in saved_paths if Path(path).exists()]
+            absent_paths = [path for path in saved_paths if path not in existing_paths]
+            if absent_paths:
+                missing_paths.extend(f"{slot_key}: {path}" for path in absent_paths)
+
+            if existing_paths and not absent_paths:
+                widget_data["selected_paths"] = existing_paths
+                self._remember_slot_load(slot_key)
+                self._update_slot_path_label(slot_key, existing_paths)
+            elif absent_paths:
+                widget_data["selected_paths"] = []
+                label = widget_data.get("path_label")
+                if isinstance(label, QLabel):
+                    missing_names = ", ".join(Path(p).name for p in absent_paths[:3])
+                    if len(absent_paths) > 3:
+                        missing_names += ", ..."
+                    label.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+                    label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    label.setText(self.format_ui_rtl_text(f"חסר: {missing_names}"))
+                    label.setStyleSheet("color: #c62828;")
+                self._update_slot_ipe_indicator(slot_key)
+
+        if missing_paths:
+            preview = "\n".join(missing_paths[:12])
+            if len(missing_paths) > 12:
+                preview += f"\n(+{len(missing_paths) - 12} נוספים)"
+            message = (
+                "חלק מקבצי הקליטה שנשמרו מהפעלה קודמת לא נמצאו בנתיב.\n"
+                "השורה סומנה כחסרה — ניתן לבחור קבצים מחדש.\n\n"
+                f"{preview}"
+            )
+            self._log_to_console(message.replace("\n", " | "), "warn")
+            try:
+                QMessageBox.warning(self, "קבצים חסרים", message)
+            except Exception:
+                pass
+
+        missing_ipe: list[str] = []
+        for slot_key, entries in list(self.ipe_evidence_data.items()):
+            if not isinstance(entries, list):
+                continue
+            kept: list[dict[str, Any]] = []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                stored = str(entry.get("stored_path", "") or "").strip()
+                if stored and Path(stored).exists():
+                    kept.append(entry)
+                else:
+                    name = entry.get("original_filename") or stored or entry.get("id") or "?"
+                    missing_ipe.append(f"{slot_key}: {name}")
+            self.ipe_evidence_data[slot_key] = kept
+        if missing_ipe:
+            preview = ", ".join(missing_ipe[:8])
+            if len(missing_ipe) > 8:
+                preview += f" (+{len(missing_ipe) - 8})"
+            self._log_to_console(f"ראיות IPE חסרות בדיסק: {preview}", "warn")
+
+        # Restore only wires selected_paths; refresh so the user-review tab
+        # reflects USR02 / ADR6 that came back from the previous session.
+        self.refresh_user_preview()
 
     def _user_preview_settings_path(self) -> Path:
         return self.ui_state_repository.user_preview_settings_path()
@@ -4788,6 +5235,131 @@ class ValidationDesktopApp(QMainWindow):
         if normalized_value in {"64", "128", "129"}:
             return "נעול"
         return normalized_value
+
+    def _usr02_status_type_lookup(self) -> dict[tuple[str, str], dict[str, str]]:
+        """Map (MANDT, BNAME) → {STATUS, USTYP, TRDAT, UFLAG} from loaded USR02 rows."""
+        lookup: dict[tuple[str, str], dict[str, str]] = {}
+        for row in self._load_preview_rows("USR02"):
+            if not isinstance(row, dict):
+                continue
+            mandt = self._get_row_value(row, "MANDT").strip().upper()
+            bname = self._get_row_value(row, "BNAME").strip().upper()
+            if not mandt or not bname:
+                continue
+            uflag = self._get_row_value(row, "UFLAG")
+            status_existing = self._get_row_value(row, "STATUS")
+            if status_existing in {"פעיל", "נעול"}:
+                status = status_existing
+            else:
+                status = self._format_user_status(uflag or status_existing)
+            ustyp = (self._get_row_value(row, "USTYP") or "-").strip().upper() or "-"
+            trdat = (self._get_row_value(row, "TRDAT") or "-").strip() or "-"
+            lookup[(mandt, bname)] = {
+                "STATUS": status or "-",
+                "USTYP": ustyp,
+                "TRDAT": trdat,
+                "UFLAG": uflag or "",
+            }
+        return lookup
+
+    def _usr02_attrs_for_user(
+        self,
+        lookup: dict[tuple[str, str], dict[str, str]],
+        mandt: object,
+        bname: object,
+    ) -> dict[str, str]:
+        key = (str(mandt or "").strip().upper(), str(bname or "").strip().upper())
+        entry = lookup.get(key)
+        if not entry:
+            return {"STATUS": "-", "USTYP": "-", "TRDAT": "-", "UFLAG": ""}
+        return {
+            "STATUS": entry.get("STATUS", "-") or "-",
+            "USTYP": entry.get("USTYP", "-") or "-",
+            "TRDAT": entry.get("TRDAT", "-") or "-",
+            "UFLAG": entry.get("UFLAG", "") or "",
+        }
+
+    def _enrich_population_rows_with_usr02(
+        self,
+        rows: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Copy rows and attach STATUS/USTYP/TRDAT from USR02 by client+user key."""
+        if not rows:
+            return []
+        lookup = self._usr02_status_type_lookup()
+        enriched: list[dict[str, Any]] = []
+        for raw_row in rows:
+            if not isinstance(raw_row, dict):
+                continue
+            row_copy = dict(raw_row)
+            mandt = (
+                self._get_row_value(row_copy, "MANDT")
+                or self._get_row_value(row_copy, "CLIENT")
+                or str(row_copy.get("MANDT", "") or row_copy.get("CLIENT", "") or row_copy.get("client", ""))
+            )
+            bname = (
+                self._get_row_value(row_copy, "BNAME")
+                or self._get_row_value(row_copy, "UNAME")
+                or str(
+                    row_copy.get("BNAME", "")
+                    or row_copy.get("UNAME", "")
+                    or row_copy.get("user_name", "")
+                    or ""
+                )
+            )
+            attrs = self._usr02_attrs_for_user(lookup, mandt, bname)
+            row_copy["STATUS"] = attrs["STATUS"]
+            row_copy["USTYP"] = attrs["USTYP"]
+            row_copy["TRDAT"] = attrs["TRDAT"]
+            enriched.append(row_copy)
+        return enriched
+
+    def _status_type_for_user(
+        self,
+        lookup: dict[tuple[str, str], dict[str, str]],
+        mandt: object,
+        bname: object,
+    ) -> tuple[str, str, str]:
+        attrs = self._usr02_attrs_for_user(lookup, mandt, bname)
+        return attrs["STATUS"], attrs["USTYP"], attrs["TRDAT"]
+
+    def _audit_period_dates(self) -> tuple[date | None, date | None]:
+        """Return (start, end) from system-settings user_review_period."""
+        settings = self._current_system_settings()
+        period_cfg = settings.get("user_review_period", {}) if isinstance(settings, dict) else {}
+        start = self._parse_user_preview_date(str(period_cfg.get("start_date", "")).strip())
+        end = self._parse_user_preview_date(str(period_cfg.get("end_date", "")).strip())
+        return (
+            start.date() if start is not None else None,
+            end.date() if end is not None else None,
+        )
+
+    def _is_user_finding_in_scope(
+        self,
+        attrs: dict[str, str],
+        period_start: date | None,
+        period_end: date | None,
+    ) -> bool:
+        """Locked users are findings only when TRDAT exists and falls in audit period.
+
+        Unlocked users (or users without USR02 lock confirmation) always stay in scope.
+        """
+        uflag = attrs.get("UFLAG", "")
+        status = attrs.get("STATUS", "-")
+        confirmed_locked = self._is_user_locked(uflag) or status == "נעול"
+        if not confirmed_locked:
+            return True
+
+        trdat_raw = str(attrs.get("TRDAT", "") or "").strip()
+        if not trdat_raw or trdat_raw == "-":
+            return False
+        trdat = self._parse_user_preview_date(trdat_raw)
+        if trdat is None:
+            return False
+        if period_start is None:
+            return False
+        end = period_end if period_end is not None else date.max
+        return period_start <= trdat.date() <= end
 
     @staticmethod
     def _parse_user_preview_date(raw_value: object) -> datetime | None:
@@ -5438,6 +6010,10 @@ class ValidationDesktopApp(QMainWindow):
             # Auto-export must never block the run summary dialog.
             pass
 
+        # Domain intake does not select files itself; refresh so the review tab
+        # shows USR02 users that were already loaded for this run.
+        self.refresh_user_preview()
+
         if invalid_slots or failed_slots:
             QMessageBox.warning(self, "בדיקת תחום הושלמה עם ממצאים", "\n".join(summary_lines))
         else:
@@ -5539,6 +6115,8 @@ class ValidationDesktopApp(QMainWindow):
             self.export_run_log_to_excel(open_after_export=False)
         except Exception:
             pass
+
+        self.refresh_user_preview()
 
         if invalid_slots or failed_slots:
             QMessageBox.warning(self, "בדיקת קבוצה הושלמה עם ממצאים", "\n".join(summary_lines))
@@ -6091,11 +6669,14 @@ class ValidationDesktopApp(QMainWindow):
         permissions_users_layout = QVBoxLayout(self.permissions_users_group)
         permissions_users_layout.setContentsMargins(8, 14, 8, 8)
 
-        self.permissions_users_table = QTableWidget(0, 2)
+        self.permissions_users_table = QTableWidget(0, 5)
         self.permissions_users_table.setItemDelegate(_RightAlignDelegate(self.permissions_users_table))
         self.permissions_users_table.setHorizontalHeaderLabels([
             self.format_rtl_text("קליינט"),
             self.format_rtl_text("משתמש"),
+            self.format_rtl_text("סטטוס משתמש"),
+            self.format_rtl_text("סוג משתמש"),
+            self.format_rtl_text("כניסה אחרונה"),
         ])
         _perm_users_hdr = self.permissions_users_table.horizontalHeader()
         _perm_users_hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
@@ -6150,11 +6731,14 @@ class ValidationDesktopApp(QMainWindow):
         user_mgmt_users_layout = QVBoxLayout(self.user_mgmt_users_group)
         user_mgmt_users_layout.setContentsMargins(8, 14, 8, 8)
 
-        self.user_mgmt_users_table = QTableWidget(0, 2)
+        self.user_mgmt_users_table = QTableWidget(0, 5)
         self.user_mgmt_users_table.setItemDelegate(_RightAlignDelegate(self.user_mgmt_users_table))
         self.user_mgmt_users_table.setHorizontalHeaderLabels([
             self.format_rtl_text("קליינט"),
             self.format_rtl_text("משתמש"),
+            self.format_rtl_text("סטטוס משתמש"),
+            self.format_rtl_text("סוג משתמש"),
+            self.format_rtl_text("כניסה אחרונה"),
         ])
         _usrmgmt_users_hdr = self.user_mgmt_users_table.horizontalHeader()
         _usrmgmt_users_hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
@@ -6270,8 +6854,27 @@ class ValidationDesktopApp(QMainWindow):
             self.permissions_users_by_control[record_key] = []
             return
 
+        usr02_lookup = self._usr02_status_type_lookup()
+        period_start, period_end = self._audit_period_dates()
+        any_finding_users = False
         for client_name, client_users in sorted(merged_users_by_client.items(), key=lambda item: item[0]):
-            users_count = len(client_users)
+            enriched_users: list[dict[str, Any]] = []
+            for user_name, profiles in sorted(client_users.items()):
+                attrs = self._usr02_attrs_for_user(usr02_lookup, client_name, user_name)
+                if not self._is_user_finding_in_scope(attrs, period_start, period_end):
+                    continue
+                enriched_users.append({
+                    "client": client_name,
+                    "user_name": user_name,
+                    "STATUS": attrs["STATUS"],
+                    "USTYP": attrs["USTYP"],
+                    "TRDAT": attrs["TRDAT"],
+                    "profiles": sorted(profiles),
+                })
+            if not enriched_users:
+                continue
+            any_finding_users = True
+            users_count = len(enriched_users)
             record_key = f"{control_id}|{client_name}"
             self.permissions_summary_records[record_key] = {
                 "record_key": record_key,
@@ -6280,16 +6883,21 @@ class ValidationDesktopApp(QMainWindow):
                 "finding_text": f"נמצאו {users_count} משתמשים בעלי פרופילים חזקים",
                 "users_count": users_count,
                 "risk_level": control_meta.get("risk_level", "-"),
-                "status": "עם ממצא" if users_count > 0 else "תקין",
+                "status": "עם ממצא",
             }
-            self.permissions_users_by_control[record_key] = [
-                {
-                    "client": client_name,
-                    "user_name": user_name,
-                    "profiles": sorted(profiles),
-                }
-                for user_name, profiles in sorted(client_users.items())
-            ]
+            self.permissions_users_by_control[record_key] = enriched_users
+        if not any_finding_users and merged_users_by_client:
+            record_key = f"{control_id}|-"
+            self.permissions_summary_records[record_key] = {
+                "record_key": record_key,
+                "control_id": control_id,
+                "client": "-",
+                "finding_text": "נמצאו 0 משתמשים בעלי פרופילים חזקים",
+                "users_count": 0,
+                "risk_level": control_meta.get("risk_level", "-"),
+                "status": "תקין",
+            }
+            self.permissions_users_by_control[record_key] = []
 
     @staticmethod
     def _extract_control_id_from_record_key(record_key: object, fallback_control_id: str) -> str:
@@ -6557,6 +7165,9 @@ class ValidationDesktopApp(QMainWindow):
                                 "check_type": control_meta.get("check_type", "סקירת הרשאות"),
                                 "client": client_name,
                                 "user_name": user_name,
+                                "STATUS": str(user_data.get("STATUS", "-") or "-"),
+                                "USTYP": str(user_data.get("USTYP", "-") or "-"),
+                                "TRDAT": str(user_data.get("TRDAT", "-") or "-"),
                                 "actual_value": actual_value_text,
                                 "expected_value": expected_value_text,
                                 "auth_object": _auth_object_value,
@@ -6649,13 +7260,25 @@ class ValidationDesktopApp(QMainWindow):
             self.permissions_users_table.insertRow(row_index)
             client_name = str(user_data.get("client", "-") or "-")
             user_name = str(user_data.get("user_name", "-") or "-")
+            user_status = str(user_data.get("STATUS", "-") or "-")
+            user_ustyp = str(user_data.get("USTYP", "-") or "-")
+            user_trdat = str(user_data.get("TRDAT", "-") or "-")
             client_item = QTableWidgetItem(self.format_rtl_text(client_name))
             client_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             user_item = QTableWidgetItem(self.format_rtl_text(user_name))
             user_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             user_item.setData(Qt.ItemDataRole.UserRole, {"client": client_name, "user": user_name})
+            status_item = QTableWidgetItem(self.format_rtl_text(user_status))
+            status_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            ustyp_item = QTableWidgetItem(self.format_rtl_text(user_ustyp))
+            ustyp_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            trdat_item = QTableWidgetItem(self.format_rtl_text(user_trdat))
+            trdat_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.permissions_users_table.setItem(row_index, 0, client_item)
             self.permissions_users_table.setItem(row_index, 1, user_item)
+            self.permissions_users_table.setItem(row_index, 2, status_item)
+            self.permissions_users_table.setItem(row_index, 3, ustyp_item)
+            self.permissions_users_table.setItem(row_index, 4, trdat_item)
         self.permissions_users_table.resizeColumnsToContents()
 
     def show_permissions_user_profiles_dialog(self, row_index: int, _column: int) -> None:
@@ -6820,8 +7443,30 @@ class ValidationDesktopApp(QMainWindow):
             }
             users_by_control[record_key] = []
         else:
+            usr02_lookup = self._usr02_status_type_lookup()
+            period_start, period_end = self._audit_period_dates()
+            any_finding_users = False
             for mandt, client_users in sorted(users_by_client.items()):
-                users_count = len(client_users)
+                enriched_users: list[dict[str, Any]] = []
+                for uname, roles in sorted(client_users.items()):
+                    attrs = self._usr02_attrs_for_user(usr02_lookup, mandt, uname)
+                    if not self._is_user_finding_in_scope(attrs, period_start, period_end):
+                        continue
+                    enriched_users.append({
+                        "client": mandt,
+                        "user_name": uname,
+                        "STATUS": attrs["STATUS"],
+                        "USTYP": attrs["USTYP"],
+                        "TRDAT": attrs["TRDAT"],
+                        "roles": [
+                            {"agr_name": r, "objects": sorted(agr_name_objects.get(r, set()))}
+                            for r in sorted(roles)
+                        ],
+                    })
+                if not enriched_users:
+                    continue
+                any_finding_users = True
+                users_count = len(enriched_users)
                 record_key = f"{control_id}|{mandt}"
                 summary_records[record_key] = {
                     "record_key": record_key,
@@ -6829,19 +7474,20 @@ class ValidationDesktopApp(QMainWindow):
                     "finding_text": finding_found_text.format(count=users_count),
                     "users_count": users_count,
                     "risk_level": control_meta.get("risk_level", "-"),
-                    "status": "עם ממצא" if users_count > 0 else "תקין",
+                    "status": "עם ממצא",
                 }
-                users_by_control[record_key] = [
-                    {
-                        "client": mandt,
-                        "user_name": uname,
-                        "roles": [
-                            {"agr_name": r, "objects": sorted(agr_name_objects.get(r, set()))}
-                            for r in sorted(roles)
-                        ],
-                    }
-                    for uname, roles in sorted(client_users.items())
-                ]
+                users_by_control[record_key] = enriched_users
+            if not any_finding_users:
+                record_key = f"{control_id}|-"
+                summary_records[record_key] = {
+                    "record_key": record_key,
+                    "client": "-",
+                    "finding_text": finding_none_text,
+                    "users_count": 0,
+                    "risk_level": control_meta.get("risk_level", "-"),
+                    "status": "תקין",
+                }
+                users_by_control[record_key] = []
         refresh_fn()
 
     def _compute_agr_permission_findings_and(
@@ -6937,8 +7583,30 @@ class ValidationDesktopApp(QMainWindow):
             }
             users_by_control[record_key] = []
         else:
+            usr02_lookup = self._usr02_status_type_lookup()
+            period_start, period_end = self._audit_period_dates()
+            any_finding_users = False
             for mandt, client_users in sorted(users_by_client.items()):
-                users_count = len(client_users)
+                enriched_users: list[dict[str, Any]] = []
+                for uname, roles in sorted(client_users.items()):
+                    attrs = self._usr02_attrs_for_user(usr02_lookup, mandt, uname)
+                    if not self._is_user_finding_in_scope(attrs, period_start, period_end):
+                        continue
+                    enriched_users.append({
+                        "client": mandt,
+                        "user_name": uname,
+                        "STATUS": attrs["STATUS"],
+                        "USTYP": attrs["USTYP"],
+                        "TRDAT": attrs["TRDAT"],
+                        "roles": [
+                            {"agr_name": r, "objects": sorted(agr_name_objects.get(r, set()))}
+                            for r in sorted(roles)
+                        ],
+                    })
+                if not enriched_users:
+                    continue
+                any_finding_users = True
+                users_count = len(enriched_users)
                 record_key = f"{control_id}|{mandt}"
                 summary_records[record_key] = {
                     "record_key": record_key,
@@ -6946,19 +7614,20 @@ class ValidationDesktopApp(QMainWindow):
                     "finding_text": finding_found_text.format(count=users_count),
                     "users_count": users_count,
                     "risk_level": control_meta.get("risk_level", "-"),
-                    "status": "עם ממצא" if users_count > 0 else "תקין",
+                    "status": "עם ממצא",
                 }
-                users_by_control[record_key] = [
-                    {
-                        "client": mandt,
-                        "user_name": uname,
-                        "roles": [
-                            {"agr_name": r, "objects": sorted(agr_name_objects.get(r, set()))}
-                            for r in sorted(roles)
-                        ],
-                    }
-                    for uname, roles in sorted(client_users.items())
-                ]
+                users_by_control[record_key] = enriched_users
+            if not any_finding_users:
+                record_key = f"{control_id}|-"
+                summary_records[record_key] = {
+                    "record_key": record_key,
+                    "client": "-",
+                    "finding_text": finding_none_text,
+                    "users_count": 0,
+                    "risk_level": control_meta.get("risk_level", "-"),
+                    "status": "תקין",
+                }
+                users_by_control[record_key] = []
         refresh_fn()
 
     def _refresh_permission_summary_table(
@@ -7025,13 +7694,25 @@ class ValidationDesktopApp(QMainWindow):
             users_table.insertRow(row_index)
             client_name = str(user_data.get("client", "-") or "-")
             user_name = str(user_data.get("user_name", "-") or "-")
+            user_status = str(user_data.get("STATUS", "-") or "-")
+            user_ustyp = str(user_data.get("USTYP", "-") or "-")
+            user_trdat = str(user_data.get("TRDAT", "-") or "-")
             client_item = QTableWidgetItem(self.format_rtl_text(client_name))
             client_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             user_item = QTableWidgetItem(self.format_rtl_text(user_name))
             user_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             user_item.setData(Qt.ItemDataRole.UserRole, {"client": client_name, "user": user_name})
+            status_item = QTableWidgetItem(self.format_rtl_text(user_status))
+            status_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            ustyp_item = QTableWidgetItem(self.format_rtl_text(user_ustyp))
+            ustyp_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            trdat_item = QTableWidgetItem(self.format_rtl_text(user_trdat))
+            trdat_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             users_table.setItem(row_index, 0, client_item)
             users_table.setItem(row_index, 1, user_item)
+            users_table.setItem(row_index, 2, status_item)
+            users_table.setItem(row_index, 3, ustyp_item)
+            users_table.setItem(row_index, 4, trdat_item)
         users_table.resizeColumnsToContents()
 
     def _show_permission_user_dialog(
@@ -7184,11 +7865,14 @@ class ValidationDesktopApp(QMainWindow):
         auth_mgmt_users_layout = QVBoxLayout(self.auth_mgmt_users_group)
         auth_mgmt_users_layout.setContentsMargins(8, 14, 8, 8)
 
-        self.auth_mgmt_users_table = QTableWidget(0, 2)
+        self.auth_mgmt_users_table = QTableWidget(0, 5)
         self.auth_mgmt_users_table.setItemDelegate(_RightAlignDelegate(self.auth_mgmt_users_table))
         self.auth_mgmt_users_table.setHorizontalHeaderLabels([
             self.format_rtl_text("קליינט"),
             self.format_rtl_text("משתמש"),
+            self.format_rtl_text("סטטוס משתמש"),
+            self.format_rtl_text("סוג משתמש"),
+            self.format_rtl_text("כניסה אחרונה"),
         ])
         _authmgmt_users_hdr = self.auth_mgmt_users_table.horizontalHeader()
         _authmgmt_users_hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
@@ -7288,11 +7972,14 @@ class ValidationDesktopApp(QMainWindow):
         rscdok99_users_layout = QVBoxLayout(self.rscdok99_users_group)
         rscdok99_users_layout.setContentsMargins(8, 14, 8, 8)
 
-        self.rscdok99_users_table = QTableWidget(0, 2)
+        self.rscdok99_users_table = QTableWidget(0, 5)
         self.rscdok99_users_table.setItemDelegate(_RightAlignDelegate(self.rscdok99_users_table))
         self.rscdok99_users_table.setHorizontalHeaderLabels([
             self.format_rtl_text("קליינט"),
             self.format_rtl_text("משתמש"),
+            self.format_rtl_text("סטטוס משתמש"),
+            self.format_rtl_text("סוג משתמש"),
+            self.format_rtl_text("כניסה אחרונה"),
         ])
         _rscdok99_users_hdr = self.rscdok99_users_table.horizontalHeader()
         _rscdok99_users_hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
@@ -7399,11 +8086,14 @@ class ValidationDesktopApp(QMainWindow):
         data_mgmt_users_layout = QVBoxLayout(self.data_mgmt_users_group)
         data_mgmt_users_layout.setContentsMargins(8, 14, 8, 8)
 
-        self.data_mgmt_users_table = QTableWidget(0, 2)
+        self.data_mgmt_users_table = QTableWidget(0, 5)
         self.data_mgmt_users_table.setItemDelegate(_RightAlignDelegate(self.data_mgmt_users_table))
         self.data_mgmt_users_table.setHorizontalHeaderLabels([
             self.format_rtl_text("קליינט"),
             self.format_rtl_text("משתמש"),
+            self.format_rtl_text("סטטוס משתמש"),
+            self.format_rtl_text("סוג משתמש"),
+            self.format_rtl_text("כניסה אחרונה"),
         ])
         _datamgmt_users_hdr = self.data_mgmt_users_table.horizontalHeader()
         _datamgmt_users_hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
@@ -7506,11 +8196,14 @@ class ValidationDesktopApp(QMainWindow):
         transport_users_layout = QVBoxLayout(self.transport_users_group)
         transport_users_layout.setContentsMargins(8, 14, 8, 8)
 
-        self.transport_users_table = QTableWidget(0, 2)
+        self.transport_users_table = QTableWidget(0, 5)
         self.transport_users_table.setItemDelegate(_RightAlignDelegate(self.transport_users_table))
         self.transport_users_table.setHorizontalHeaderLabels([
             self.format_rtl_text("קליינט"),
             self.format_rtl_text("משתמש"),
+            self.format_rtl_text("סטטוס משתמש"),
+            self.format_rtl_text("סוג משתמש"),
+            self.format_rtl_text("כניסה אחרונה"),
         ])
         _transport_users_hdr = self.transport_users_table.horizontalHeader()
         _transport_users_hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
@@ -7613,11 +8306,14 @@ class ValidationDesktopApp(QMainWindow):
         debug_users_layout = QVBoxLayout(self.debug_users_group)
         debug_users_layout.setContentsMargins(8, 14, 8, 8)
 
-        self.debug_users_table = QTableWidget(0, 2)
+        self.debug_users_table = QTableWidget(0, 5)
         self.debug_users_table.setItemDelegate(_RightAlignDelegate(self.debug_users_table))
         self.debug_users_table.setHorizontalHeaderLabels([
             self.format_rtl_text("קליינט"),
             self.format_rtl_text("משתמש"),
+            self.format_rtl_text("סטטוס משתמש"),
+            self.format_rtl_text("סוג משתמש"),
+            self.format_rtl_text("כניסה אחרונה"),
         ])
         _debug_users_hdr = self.debug_users_table.horizontalHeader()
         _debug_users_hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
@@ -7719,11 +8415,14 @@ class ValidationDesktopApp(QMainWindow):
         job_mgmt_users_layout = QVBoxLayout(self.job_mgmt_users_group)
         job_mgmt_users_layout.setContentsMargins(8, 14, 8, 8)
 
-        self.job_mgmt_users_table = QTableWidget(0, 2)
+        self.job_mgmt_users_table = QTableWidget(0, 5)
         self.job_mgmt_users_table.setItemDelegate(_RightAlignDelegate(self.job_mgmt_users_table))
         self.job_mgmt_users_table.setHorizontalHeaderLabels([
             self.format_rtl_text("קליינט"),
             self.format_rtl_text("משתמש"),
+            self.format_rtl_text("סטטוס משתמש"),
+            self.format_rtl_text("סוג משתמש"),
+            self.format_rtl_text("כניסה אחרונה"),
         ])
         _job_mgmt_users_hdr = self.job_mgmt_users_table.horizontalHeader()
         _job_mgmt_users_hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
@@ -7901,15 +8600,24 @@ class ValidationDesktopApp(QMainWindow):
             mandt = self._get_row_value(row, "MANDT")
             gltgv_str = self._get_row_value(row, "GLTGV") or "-"
             gltgb_str = self._get_row_value(row, "GLTGB") or "-"
-            ustyp = self._get_row_value(row, "USTYP") or "-"
-            status_raw = (
-                self._get_row_value(row, "STATUS")
-                or self._get_row_value(row, "UFLAG")
-                or "-"
-            )
+            ustyp = (self._get_row_value(row, "USTYP") or "-").strip().upper() or "-"
+            status_existing = self._get_row_value(row, "STATUS")
+            uflag = self._get_row_value(row, "UFLAG")
+            if status_existing in {"פעיל", "נעול"}:
+                user_status = status_existing
+            else:
+                user_status = self._format_user_status(uflag or status_existing) or "-"
             trdat = self._get_row_value(row, "TRDAT") or "-"
 
             new_user_rows.append(row)
+            attrs = {
+                "STATUS": user_status,
+                "USTYP": ustyp,
+                "TRDAT": trdat,
+                "UFLAG": uflag or "",
+            }
+            if not self._is_user_finding_in_scope(attrs, period_start_date, period_end_date):
+                continue
             findings.append({
                 "control_id": control_id,
                 "source_file": source_file,
@@ -7923,6 +8631,9 @@ class ValidationDesktopApp(QMainWindow):
                 "expected_value": period_note,
                 "auth_object": date_field_used,
                 "status": "\u05e2\u05dd \u05de\u05de\u05e6\u05d0",
+                "STATUS": user_status,
+                "USTYP": ustyp,
+                "TRDAT": trdat,
                 "full_description": (
                     f"\u05e7\u05dc\u05d9\u05d9\u05e0\u05d8: {mandt} | "
                     f"\u05de\u05e9\u05ea\u05de\u05e9: {bname} | "
@@ -7930,7 +8641,7 @@ class ValidationDesktopApp(QMainWindow):
                     f"GLTGV: {gltgv_str} | "
                     f"\u05ea\u05d5\u05e7\u05e3 \u05e2\u05d3 (GLTGB): {gltgb_str} | "
                     f"\u05e1\u05d5\u05d2 \u05de\u05e9\u05ea\u05de\u05e9: {ustyp} | "
-                    f"\u05e1\u05d8\u05d8\u05d5\u05e1: {status_raw} | "
+                    f"\u05e1\u05d8\u05d8\u05d5\u05e1: {user_status} | "
                     f"\u05db\u05e0\u05d9\u05e1\u05d4 \u05d0\u05d7\u05e8\u05d5\u05e0\u05d4: {trdat}"
                 ),
                 "client": mandt,
@@ -7938,7 +8649,7 @@ class ValidationDesktopApp(QMainWindow):
             })
 
         total_count = len(usr02_rows)
-        finding_count = len(new_user_rows)
+        finding_count = len(findings)
 
         if findings:
             self.audit_summary_records[control_id] = {
@@ -7995,9 +8706,9 @@ class ValidationDesktopApp(QMainWindow):
     def _compute_active_users_permission_review(self) -> None:
         """Build periodic permission-review population for MA7-17_AYALON_30.
 
-        Filters active USR02 users (TRDAT in period or GLTGV-GLTGB overlap).
-        Users with strong profiles (MA3-3 / UST04+USH04) are flagged as findings;
-        remaining active users are surfaced for AGR privilege review.
+        Population gate is ``_is_user_finding_in_scope`` only (unlocked always;
+        locked only when TRDAT falls in user_review_period). The strong-profile
+        sheet is a direct copy of MA3-3 findings for full alignment.
         """
         control_id = "MA7-17_AYALON_30"
         population_fields = (
@@ -8036,37 +8747,69 @@ class ValidationDesktopApp(QMainWindow):
                 preview_by_key[(mandt, bname)] = preview_row
 
         control_meta = get_audit_control_definition(control_id)
-        ma3_meta = get_audit_control_definition("MA3-3_AYALON_14")
         source_file = self._get_slot_display_name("USR02")
         extraction_date = self._get_slot_extraction_date("USR02") or "-"
         work_env = self._current_work_environment_label()
         period_note = f"{start_text} \u2014 {end_text}" if end_text else f"\u05de-{start_text}"
-        strong_by_key = self._get_strong_profile_user_keys()
-        strong_source_file = self._permission_source_file_label("MA3-3_AYALON_14")
-        strong_extraction_date = self._permission_extraction_date_label("MA3-3_AYALON_14")
 
-        active_user_rows: list[dict[str, Any]] = []
+        # Single source of truth for the strong-profile sheet: MA3-3 findings.
+        ma3_details = list(self.audit_details_by_control.get("MA3-3_AYALON_14", []) or [])
+        strong_profile_details = [dict(row) for row in ma3_details if isinstance(row, dict)]
+        strong_active_keys: set[tuple[str, str]] = set()
+        strong_detail_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in strong_profile_details:
+            client = str(row.get("client", "") or "").strip().upper()
+            user_name = str(row.get("user_name", "") or "").strip().upper()
+            if not client or not user_name:
+                continue
+            key = (client, user_name)
+            strong_active_keys.add(key)
+            strong_detail_by_key.setdefault(key, row)
+
+        scoped_user_rows: list[dict[str, Any]] = []
         review_rows: list[dict[str, Any]] = []
         population_rows: list[dict[str, Any]] = []
-        strong_profile_details: list[dict[str, Any]] = []
-        strong_active_keys: set[tuple[str, str]] = set()
 
         for row in usr02_rows:
             if not isinstance(row, dict):
                 continue
-            if not self._is_user_active_in_period(row, period_start_date, period_end_date):
-                continue
 
             mandt = self._get_row_value(row, "MANDT")
             bname = self._get_row_value(row, "BNAME")
+            if not mandt or not bname:
+                continue
             key = (mandt.strip().upper(), bname.strip().upper())
             preview_row = preview_by_key.get(key, {})
-            profiles_set = strong_by_key.get(key, set())
-            has_strong_profile = bool(profiles_set)
-            if has_strong_profile:
-                strong_active_keys.add(key)
 
-            active_user_rows.append(row)
+            uflag = self._get_row_value(row, "UFLAG")
+            status_existing = (
+                str(preview_row.get("STATUS", "") or "").strip()
+                or self._get_row_value(row, "STATUS")
+            )
+            if status_existing in {"פעיל", "נעול"}:
+                user_status = status_existing
+            else:
+                user_status = self._format_user_status(uflag or status_existing) or "-"
+            user_ustyp = (
+                str(preview_row.get("USTYP", "") or "").strip().upper()
+                or (self._get_row_value(row, "USTYP") or "-").strip().upper()
+                or "-"
+            )
+            user_trdat = (
+                str(preview_row.get("TRDAT", "") or "").strip()
+                or self._get_row_value(row, "TRDAT")
+                or "-"
+            )
+            attrs = {
+                "STATUS": user_status,
+                "USTYP": user_ustyp,
+                "TRDAT": user_trdat,
+                "UFLAG": uflag or "",
+            }
+            if not self._is_user_finding_in_scope(attrs, period_start_date, period_end_date):
+                continue
+
+            scoped_user_rows.append(row)
             population_rows.append({
                 "__profile": "USR02",
                 **{
@@ -8075,36 +8818,18 @@ class ValidationDesktopApp(QMainWindow):
                 },
             })
 
-            if has_strong_profile:
-                profiles_list = sorted(profiles_set)
-                profiles_block = "\n".join(f"- {name}" for name in profiles_list)
-                full_desc_text = (
-                    f"\u05e7\u05dc\u05d9\u05d9\u05e0\u05d8: {mandt}\n"
-                    f"\u05de\u05e9\u05ea\u05de\u05e9: {bname}\n\n"
-                    f"\u05e4\u05e8\u05d5\u05e4\u05d9\u05dc\u05d9\u05dd \u05d7\u05d6\u05e7\u05d9\u05dd:\n{profiles_block}"
-                )
-                strong_detail = {
-                    "control_id": "MA3-3_AYALON_14",
-                    "source_file": strong_source_file,
-                    "extraction_date": strong_extraction_date,
-                    "work_environment": work_env,
-                    "category": ma3_meta.get("category", "-"),
-                    "risk_level": ma3_meta.get("risk_level", "-"),
-                    "description": ma3_meta.get("description", "-"),
-                    "check_type": ma3_meta.get("check_type", "-"),
-                    "client": mandt,
-                    "user_name": bname,
-                    "actual_value": ", ".join(profiles_list),
-                    "expected_value": "",
-                    "auth_object": "-",
-                    "status": "\u05e2\u05dd \u05de\u05de\u05e6\u05d0",
-                    "full_description": full_desc_text,
-                }
-                strong_profile_details.append(strong_detail)
-                review_rows.append({
-                    **strong_detail,
-                    "control_id": control_id,
-                })
+            if key in strong_active_keys:
+                strong_src = dict(strong_detail_by_key.get(key, {}))
+                strong_src["control_id"] = control_id
+                if not strong_src.get("STATUS"):
+                    strong_src["STATUS"] = user_status
+                if not strong_src.get("USTYP"):
+                    strong_src["USTYP"] = user_ustyp
+                if not strong_src.get("TRDAT"):
+                    strong_src["TRDAT"] = user_trdat
+                if not strong_src.get("status"):
+                    strong_src["status"] = "עם ממצא"
+                review_rows.append(strong_src)
             else:
                 review_rows.append({
                     "control_id": control_id,
@@ -8116,39 +8841,42 @@ class ValidationDesktopApp(QMainWindow):
                     "description": control_meta.get("description", "-"),
                     "check_type": control_meta.get("check_type", "-"),
                     "actual_value": period_note,
-                    "expected_value": "\u05e1\u05e7\u05d9\u05e8\u05ea \u05d4\u05e8\u05e9\u05d0\u05d5\u05ea \u05ea\u05e7\u05d5\u05e4\u05ea\u05d9\u05ea",
+                    "expected_value": "סקירת הרשאות תקופתית",
                     "auth_object": "-",
-                    "status": "\u05dc\u05e1\u05e7\u05d9\u05e8\u05d4",
+                    "status": "לסקירה",
+                    "STATUS": user_status,
+                    "USTYP": user_ustyp,
+                    "TRDAT": user_trdat,
                     "full_description": (
-                        f"\u05e7\u05dc\u05d9\u05d9\u05e0\u05d8: {mandt} | "
-                        f"\u05de\u05e9\u05ea\u05de\u05e9: {bname} | "
-                        f"\u05de\u05d7\u05dc\u05e7\u05d4: {preview_row.get('DEPARTMENT', '-')} | "
-                        f"\u05e1\u05d8\u05d8\u05d5\u05e1: {preview_row.get('STATUS', row.get('STATUS', '-'))} | "
-                        f"\u05db\u05e0\u05d9\u05e1\u05d4 \u05d0\u05d7\u05e8\u05d5\u05e0\u05d4: {preview_row.get('TRDAT', row.get('TRDAT', '-'))}"
+                        f"קליינט: {mandt} | "
+                        f"משתמש: {bname} | "
+                        f"מחלקה: {preview_row.get('DEPARTMENT', '-')} | "
+                        f"סטטוס: {user_status} | "
+                        f"סוג משתמש: {user_ustyp} | "
+                        f"כניסה אחרונה: {user_trdat}"
                     ),
                     "client": mandt,
                     "user_name": bname,
                 })
 
-        active_count = len(active_user_rows)
+        scoped_count = len(scoped_user_rows)
         finding_count = len(strong_active_keys)
         strong_profile_notes: list[str] = []
-        if not self._get_critical_roles():
-            strong_profile_notes.append(
-                "\u05dc\u05d0 \u05d4\u05d5\u05d2\u05d3\u05e8\u05d5 \u05e4\u05e8\u05d5\u05e4\u05d9\u05dc\u05d9 \u05de\u05e9\u05ea\u05de\u05e9\u05d9\u05d9 \u05e2\u05dc "
-                "\u05d1\u05d4\u05d2\u05d3\u05e8\u05d5\u05ea \u05d4\u05de\u05e2\u05e8\u05db\u05ea \u2014 "
-                "\u05d1\u05d3\u05d9\u05e7\u05ea \u05e4\u05e8\u05d5\u05e4\u05d9\u05dc\u05d9\u05dd \u05d7\u05d6\u05e7\u05d9\u05dd \u05dc\u05d0 \u05d1\u05d5\u05e6\u05e2\u05d4."
-            )
-        elif not self._strong_profile_data:
-            strong_profile_notes.append(
-                "\u05dc\u05d0 \u05e0\u05d8\u05e2\u05e0\u05d5 UST04 \u05d5/\u05d0\u05d5 USH04 \u2014 "
-                "\u05dc\u05d0 \u05e0\u05d9\u05ea\u05df \u05dc\u05d6\u05d4\u05d5\u05ea \u05e4\u05e8\u05d5\u05e4\u05d9\u05dc\u05d9\u05dd \u05d7\u05d6\u05e7\u05d9\u05dd."
-            )
-        elif active_count > 0 and not strong_profile_details:
-            strong_profile_notes.append(
-                "\u05dc\u05d0 \u05e0\u05de\u05e6\u05d0\u05d5 \u05de\u05e9\u05ea\u05de\u05e9\u05d9\u05dd \u05e4\u05e2\u05d9\u05dc\u05d9\u05dd "
-                "\u05e2\u05dd \u05e4\u05e8\u05d5\u05e4\u05d9\u05dc\u05d9\u05dd \u05d7\u05d6\u05e7\u05d9\u05dd."
-            )
+        if not strong_profile_details:
+            if not self._get_critical_roles():
+                strong_profile_notes.append(
+                    "לא הוגדרו פרופילי משתמשיי על בהגדרות המערכת — "
+                    "בדיקת פרופילים חזקים לא בוצעה."
+                )
+            elif "MA3-3_AYALON_14" not in self.audit_details_by_control and not self._strong_profile_data:
+                strong_profile_notes.append(
+                    "לא בוצעה בדיקת MA3-3 / אין ממצאים — "
+                    "לא ניתן להציג משתמשים עם פרופילים חזקים."
+                )
+            else:
+                strong_profile_notes.append(
+                    "לא בוצעה בדיקת MA3-3 / אין ממצאים."
+                )
 
         self.audit_summary_records[control_id] = {
             "control_id": control_id,
@@ -8158,9 +8886,9 @@ class ValidationDesktopApp(QMainWindow):
             "work_environment": work_env,
             "risk_level": control_meta.get("risk_level", "-"),
             "description": control_meta.get("description", "-"),
-            "valid_records": max(active_count - finding_count, 0),
+            "valid_records": max(scoped_count - finding_count, 0),
             "finding_records": finding_count,
-            "total_records": active_count,
+            "total_records": scoped_count,
         }
         if review_rows:
             self.audit_details_by_control[control_id] = review_rows
@@ -8171,8 +8899,8 @@ class ValidationDesktopApp(QMainWindow):
         if strong_profile_notes:
             self.ma717_strong_profile_notes_by_control[control_id] = " ".join(strong_profile_notes)
 
-        non_strong_active_rows = [
-            row for row in active_user_rows
+        non_strong_scoped_rows = [
+            row for row in scoped_user_rows
             if (
                 self._get_row_value(row, "MANDT").strip().upper(),
                 self._get_row_value(row, "BNAME").strip().upper(),
@@ -8180,7 +8908,7 @@ class ValidationDesktopApp(QMainWindow):
         ]
         self._build_joiners_auth_rows_for_control(
             control_id=control_id,
-            new_user_rows=non_strong_active_rows,
+            new_user_rows=non_strong_scoped_rows,
             period_start_date=period_start_date,
             period_end_date=period_end_date,
             assignment_mode="current_all_roles",
@@ -8227,6 +8955,8 @@ class ValidationDesktopApp(QMainWindow):
                 new_user_keys.add((mandt, bname))
         if not new_user_keys:
             return
+
+        usr02_lookup = self._usr02_status_type_lookup()
 
         agr1251_by_role: dict[str, list[dict[str, Any]]] = {}
         for auth_row in self.agr_1251_cached_rows:
@@ -8313,12 +9043,18 @@ class ValidationDesktopApp(QMainWindow):
                 to_display = str(to_raw or "-").strip() or "-"
                 is_initial = agr_name_upper == initial_agr and bool(agr_name_upper)
 
+                user_status, user_ustyp, user_trdat = self._status_type_for_user(
+                    usr02_lookup, mandt, uname
+                )
                 auth_rows = agr1251_by_role.get(agr_name_upper, [])
                 if not auth_rows:
                     privilege_rows.append({
                         "__profile": "AGR_1251 × AGR_USERS",
                         "MANDT": mandt or "-",
                         "UNAME": uname or "-",
+                        "STATUS": user_status,
+                        "USTYP": user_ustyp,
+                        "TRDAT": user_trdat,
                         "AGR_NAME": agr_name or "-",
                         "FROM_DAT": from_display,
                         "TO_DAT": to_display,
@@ -8338,6 +9074,9 @@ class ValidationDesktopApp(QMainWindow):
                         "__profile": "AGR_1251 × AGR_USERS",
                         "MANDT": mandt or "-",
                         "UNAME": uname or "-",
+                        "STATUS": user_status,
+                        "USTYP": user_ustyp,
+                        "TRDAT": user_trdat,
                         "AGR_NAME": agr_name or "-",
                         "FROM_DAT": from_display,
                         "TO_DAT": to_display,
@@ -8408,31 +9147,56 @@ class ValidationDesktopApp(QMainWindow):
 
         control_meta = get_audit_control_definition(control_id)
         dev_lookup = {(str(d.get("MANDT", "")).strip(), str(d.get("BNAME", "")).strip().upper()) for d in dev_list}
-        
+        period_start, period_end = self._audit_period_dates()
+
         findings: list[dict[str, Any]] = []
         active_developers_count = 0
-        
+
         for row in usr02_rows:
             mandt = self._get_row_value(row, "MANDT")
             bname = self._get_row_value(row, "BNAME").upper()
+            if (mandt, bname) not in dev_lookup:
+                continue
             uflag = self._get_row_value(row, "UFLAG")
-            
-            if (mandt, bname) in dev_lookup and not self._is_user_locked(uflag):
-                active_developers_count += 1
-                findings.append({
-                    "control_id": control_id,
-                    "source_file": self._get_slot_display_name("USR02"),
-                    "extraction_date": self._get_slot_extraction_date("USR02"),
-                    "work_environment": self._current_work_environment_label(),
-                    "category": control_meta.get("category", "-"),
-                    "risk_level": control_meta.get("risk_level", "-"),
-                    "description": control_meta.get("description", "-"),
-                    "check_type": control_meta.get("check_type", "-"),
-                    "actual_value": bname,
-                    "expected_value": "מפתח ללא גישת ייצור",
-                    "status": "עם ממצא",
-                    "full_description": f"המשתמש {bname} (MANDT {mandt}) מוגדר כמפתח וזוהה כפעיל בסביבת הייצור.",
-                })
+            status_existing = self._get_row_value(row, "STATUS")
+            if status_existing in {"פעיל", "נעול"}:
+                user_status = status_existing
+            else:
+                user_status = self._format_user_status(uflag or status_existing) or "-"
+            user_ustyp = (self._get_row_value(row, "USTYP") or "-").strip().upper() or "-"
+            user_trdat = self._get_row_value(row, "TRDAT") or "-"
+            attrs = {
+                "STATUS": user_status,
+                "USTYP": user_ustyp,
+                "TRDAT": user_trdat,
+                "UFLAG": uflag or "",
+            }
+            if not self._is_user_finding_in_scope(attrs, period_start, period_end):
+                continue
+            active_developers_count += 1
+            findings.append({
+                "control_id": control_id,
+                "source_file": self._get_slot_display_name("USR02"),
+                "extraction_date": self._get_slot_extraction_date("USR02"),
+                "work_environment": self._current_work_environment_label(),
+                "category": control_meta.get("category", "-"),
+                "risk_level": control_meta.get("risk_level", "-"),
+                "description": control_meta.get("description", "-"),
+                "check_type": control_meta.get("check_type", "-"),
+                "actual_value": bname,
+                "expected_value": "מפתח ללא גישת ייצור",
+                "status": "עם ממצא",
+                "STATUS": user_status,
+                "USTYP": user_ustyp,
+                "TRDAT": user_trdat,
+                "client": mandt,
+                "user_name": bname,
+                "full_description": (
+                    f"המשתמש {bname} (MANDT {mandt}) מוגדר כמפתח וזוהה בסביבת הייצור. "
+                    f"סטטוס: {user_status} | סוג משתמש: {user_ustyp} | "
+                    f"כניסה אחרונה: {user_trdat}"
+                ),
+            })
 
         if findings:
             self.audit_summary_records[control_id] = {
@@ -8654,6 +9418,10 @@ class ValidationDesktopApp(QMainWindow):
                 for row in _review_preview_rows
             ]
 
+        # Attach USR02 STATUS/USTYP/TRDAT after the examined population is fully built.
+        if control_id in self.USR02_ENRICHMENT_WP_CONTROLS and raw_population_rows:
+            raw_population_rows = self._enrich_population_rows_with_usr02(raw_population_rows)
+
         # Filter IPE entries by matching slot key, enriching each with extraction_date + population_count
         slot_key = self.control_to_slot_key.get(control_id, "")
         ipe_entries: list[dict[str, Any]] = []
@@ -8712,6 +9480,33 @@ class ValidationDesktopApp(QMainWindow):
             for entry in entries or []:
                 if control_id in (entry.get("control_ids") or []):
                     ipe_entries.append(_enrich(entry, s_key))
+
+        # Controls that enrich from USR02 always attach USR02 IPE evidence.
+        if control_id in self.USR02_ENRICHMENT_WP_CONTROLS:
+            seen_ipe_keys: set[str] = set()
+            for existing in ipe_entries:
+                key = str(
+                    existing.get("id")
+                    or existing.get("stored_path")
+                    or existing.get("original_filename")
+                    or ""
+                ).strip()
+                if key:
+                    seen_ipe_keys.add(key)
+            for entry in (self.ipe_evidence_data.get("USR02", []) or []):
+                if not isinstance(entry, dict):
+                    continue
+                key = str(
+                    entry.get("id")
+                    or entry.get("stored_path")
+                    or entry.get("original_filename")
+                    or ""
+                ).strip()
+                if key and key in seen_ipe_keys:
+                    continue
+                if key:
+                    seen_ipe_keys.add(key)
+                ipe_entries.append(_enrich(entry, "USR02"))
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         safe_id = re.sub(r"[\\/*?:\[\]&]", "_", control_id)
@@ -8803,6 +9598,9 @@ class ValidationDesktopApp(QMainWindow):
                 strong_profile_note=strong_profile_note,
                 strong_profile_sheet_name=strong_profile_sheet_name,
                 compensating_control_entry=self.compensating_controls_data.get(control_id),
+                company_full_name=self._current_company_full_name(),
+                company_short_code=self._current_company_short_code(),
+                company_logo_path=self._current_company_logo_path(),
             )
         except Exception as exc:
             if plog is not None:
@@ -8980,6 +9778,7 @@ class ValidationDesktopApp(QMainWindow):
         self.run_log_table.setRowCount(0)
         self.refresh_user_preview()
         self.tabs.setCurrentIndex(0)
+        self._persist_slot_intake_state()
 
     def _reset_runtime_state(self) -> None:
         """Full in-memory reset used by the test suite to reuse a shared window instance.

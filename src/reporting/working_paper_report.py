@@ -21,6 +21,10 @@ from openpyxl.drawing.image import Image as XLImage
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from src.services.company_branding_service import (
+    DEFAULT_COMPANY_SHORT_CODE,
+    display_control_id,
+)
 from src.validators.spec_rules import (
     AUDIT_CONTROL_DEFINITIONS,
     CONTROL_REQUIRED_TABLES,
@@ -97,6 +101,9 @@ def write_control_working_paper(
     strong_profile_note: str | None = None,
     strong_profile_sheet_name: str = "משתמשים עם פרופילים חזקים",
     compensating_control_entry: dict[str, Any] | None = None,
+    company_full_name: str | None = None,
+    company_short_code: str | None = None,
+    company_logo_path: str | None = None,
 ) -> Path:
     """Build the working-paper workbook and save to *output_path*.
 
@@ -129,12 +136,21 @@ def write_control_working_paper(
         Optional note shown above the strong-profile findings sheet.
     strong_profile_sheet_name : str
         Title for the optional strong-profile sheet.
+    company_full_name : str | None
+        Audited company full name for overview title.
+    company_short_code : str | None
+        Short code replacing AYALON in displayed control ids.
+    company_logo_path : str | None
+        Optional logo image path embedded in overview header.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     workbook = Workbook()
 
+    short_code = company_short_code or DEFAULT_COMPANY_SHORT_CODE
+    displayed_control_id = display_control_id(control_id, short_code)
+
     overview_sheet = workbook.active
-    overview_sheet.title = _sanitize_sheet_name(control_id)
+    overview_sheet.title = _sanitize_sheet_name(displayed_control_id)
     _write_overview_sheet(
         overview_sheet,
         control_id=control_id,
@@ -145,6 +161,9 @@ def write_control_working_paper(
         notes=notes,
         critical_roles=critical_roles,
         raw_population_note=raw_population_note,
+        company_full_name=company_full_name or "",
+        company_short_code=short_code,
+        company_logo_path=company_logo_path or "",
     )
 
     ipe_sheet = workbook.create_sheet("IPE")
@@ -236,6 +255,9 @@ def _write_overview_sheet(
     notes: list[str] | None = None,
     critical_roles: list[str] | None = None,
     raw_population_note: str | None = None,
+    company_full_name: str = "",
+    company_short_code: str = DEFAULT_COMPANY_SHORT_CODE,
+    company_logo_path: str = "",
 ) -> None:
     _set_rtl(sheet)
     sheet.column_dimensions["A"].width = 26
@@ -286,9 +308,10 @@ def _write_overview_sheet(
         )
 
     extraction_date = str(summary_record.get("extraction_date", "-") or "-")
+    displayed_control_id = display_control_id(control_id, company_short_code)
 
     rows: list[tuple[str, str]] = [
-        ("מספר בקרה", control_id),
+        ("מספר בקרה", displayed_control_id),
         ("שם מערכת", "SAP HANA Application"),
         ("סביבת מערכת", work_environment_label or "-"),
         ("תאריך הפקה", extraction_date),
@@ -303,15 +326,31 @@ def _write_overview_sheet(
     if cleaned_notes:
         rows.append(("הערות", "\n".join(cleaned_notes)))
 
-    # Title row
-    sheet.cell(row=1, column=1, value="פרטי הבקרה")
+    # Title row — audited company full name when available
+    title_text = str(company_full_name or "").strip() or "פרטי הבקרה"
+    sheet.cell(row=1, column=1, value=title_text)
     sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=2)
     title_cell = sheet.cell(row=1, column=1)
     title_cell.fill = _SECTION_FILL
     title_cell.font = _SECTION_FONT
     title_cell.alignment = _CENTER
     title_cell.border = _BORDER
-    sheet.row_dimensions[1].height = 24
+    sheet.row_dimensions[1].height = 36
+
+    logo_file = Path(str(company_logo_path or "").strip())
+    if logo_file.exists() and logo_file.is_file():
+        try:
+            img = XLImage(str(logo_file))
+            # Keep logo compact in the title band.
+            max_height = 40
+            if img.height and img.height > max_height:
+                ratio = max_height / float(img.height)
+                img.height = max_height
+                img.width = int(img.width * ratio) if img.width else img.width
+            img.anchor = "B1"
+            sheet.add_image(img)
+        except Exception as exc:  # pragma: no cover - image decode issues
+            _logger.warning("Failed embedding company logo in working paper: %s", exc)
 
     for idx, (key, value) in enumerate(rows, start=2):
         key_cell = sheet.cell(row=idx, column=1, value=key)
@@ -967,7 +1006,12 @@ def _write_examined_population_sheet(
     else:
         raw_for_table = raw_population_rows
 
-    column_labels = _load_field_labels(profile) if profile else {}
+    column_labels = dict(_load_field_labels(profile) if profile else {})
+    column_labels.update({
+        "STATUS": "סטטוס משתמש",
+        "USTYP": "סוג משתמש",
+        "TRDAT": "כניסה אחרונה",
+    })
 
     next_row = _write_table_block(
         sheet,
@@ -1005,6 +1049,9 @@ def _write_privilege_rows_sheet(
     preferred_columns = [
         "MANDT",
         "UNAME",
+        "STATUS",
+        "USTYP",
+        "TRDAT",
         "AGR_NAME",
         "FROM_DAT",
         "TO_DAT",
@@ -1018,6 +1065,9 @@ def _write_privilege_rows_sheet(
     column_labels = {
         "MANDT": "קליינט",
         "UNAME": "משתמש",
+        "STATUS": "סטטוס משתמש",
+        "USTYP": "סוג משתמש",
+        "TRDAT": "כניסה אחרונה",
         "AGR_NAME": "רול",
         "FROM_DAT": "תאריך התחלה",
         "TO_DAT": "תאריך סיום",
@@ -1105,4 +1155,9 @@ def _write_findings_sheet(
         key_columns=None,
         use_status_column=True,
         drop_columns={"description"},
+        column_labels={
+            "STATUS": "סטטוס משתמש",
+            "USTYP": "סוג משתמש",
+            "TRDAT": "כניסה אחרונה",
+        },
     )

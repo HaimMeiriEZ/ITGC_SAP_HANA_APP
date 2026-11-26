@@ -6,7 +6,7 @@
 ; or: ISCC.exe scripts\ITGC_SAP_APP.iss
 
 #define MyAppName "ITGC SAP HANA APP"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Ayalon"
 #define MyAppExeName "ITGC_SAP_APP.exe"
 ; Fixed AppId for upgrades (do not change between releases)
@@ -58,6 +58,9 @@ Name: "{app}\data\output"
 Name: "{app}\data\evidence"
 Name: "{app}\data\compensating_controls"
 Name: "{app}\data\knowledge_base"
+Name: "{app}\data\logs"
+Name: "{app}\data\job_history"
+Name: "{app}\data\config"
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

@@ -39,12 +39,16 @@ $InputDir = Join-Path $DataRoot "input"
 $EvidenceDir = Join-Path $DataRoot "evidence"
 $CompDir = Join-Path $DataRoot "compensating_controls"
 $KbDir = Join-Path $DataRoot "knowledge_base"
-New-Item -ItemType Directory -Force -Path $OutputDir, $InputDir, $EvidenceDir, $CompDir, $KbDir | Out-Null
+$LogsDir = Join-Path $DataRoot "logs"
+$JobHistoryDir = Join-Path $DataRoot "job_history"
+$ConfigDir = Join-Path $DataRoot "config"
+New-Item -ItemType Directory -Force -Path $OutputDir, $InputDir, $EvidenceDir, $CompDir, $KbDir, $LogsDir, $JobHistoryDir, $ConfigDir | Out-Null
 
 $SrcKb = Join-Path $Root "data\knowledge_base"
 if (Test-Path $SrcKb) {
     Copy-Item -Force (Join-Path $SrcKb "controls_catalog.json") (Join-Path $KbDir "controls_catalog.json") -ErrorAction SilentlyContinue
     Copy-Item -Force (Join-Path $SrcKb "field_labels.json") (Join-Path $KbDir "field_labels.json") -ErrorAction SilentlyContinue
+    Copy-Item -Force (Join-Path $SrcKb "logging_config.json") (Join-Path $KbDir "logging_config.json") -ErrorAction SilentlyContinue
 }
 
 $SrcSettings = Join-Path $Root "data\output\system_settings.json"

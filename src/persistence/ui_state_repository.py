@@ -254,6 +254,59 @@ class UiStateRepository:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(layout, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    def slot_intake_state_path(self) -> Path:
+        return self._output_dir / "slot_intake_state.json"
+
+    def load_slot_intake_state(self, allow_persistence: bool) -> dict[str, Any]:
+        """Return ``{"slots": {slot_key: {"selected_paths": [...], "extraction_date": "..."}}}``."""
+        if not allow_persistence:
+            return {"slots": {}}
+        path = self.slot_intake_state_path()
+        if not path.exists():
+            return {"slots": {}}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {"slots": {}}
+        if not isinstance(raw, dict):
+            return {"slots": {}}
+        slots_raw = raw.get("slots", {})
+        if not isinstance(slots_raw, dict):
+            return {"slots": {}}
+
+        slots: dict[str, dict[str, Any]] = {}
+        for slot_key, entry in slots_raw.items():
+            if not isinstance(entry, dict):
+                continue
+            paths_raw = entry.get("selected_paths", [])
+            if isinstance(paths_raw, str):
+                paths = [paths_raw.strip()] if paths_raw.strip() else []
+            elif isinstance(paths_raw, list):
+                paths = [str(p).strip() for p in paths_raw if str(p).strip()]
+            else:
+                paths = []
+            extraction_date = str(entry.get("extraction_date", "") or "").strip()
+            slots[str(slot_key)] = {
+                "selected_paths": paths,
+                "extraction_date": extraction_date,
+            }
+        return {"slots": slots}
+
+    def save_slot_intake_state(
+        self,
+        allow_persistence: bool,
+        state: dict[str, Any],
+    ) -> None:
+        if not allow_persistence:
+            return
+        path = self.slot_intake_state_path()
+        slots_raw = state.get("slots", {}) if isinstance(state, dict) else {}
+        if not isinstance(slots_raw, dict):
+            slots_raw = {}
+        payload = {"slots": slots_raw}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
 
 class IpeEvidenceRepository:
     """Persists IPE (Information Produced by Entity) screenshot metadata and manages stored image files."""
